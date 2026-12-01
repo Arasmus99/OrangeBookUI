@@ -10,12 +10,14 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-# Validated reference palette (light mode); slot 1 blue carries single-series charts
-BLUE = "#257de0"
-BLUE_LIGHT = "#84b9f3"   # ordinal step 250: lighter end of the dumbbell
-BLUE_DARK = "#1757ac"    # ordinal step 600: darker end of the dumbbell
-GRAY = "#b4b4b4"         # de-emphasized "other" segment
-TEXT_SECONDARY = "#666666"
+# Brand palette, checked with the palette validator: teal always means "solid form",
+# cool gray means everything else. Teal is the firm's logo teal, deepened to pass the
+# chroma and 3:1 contrast checks on white.
+TEAL = "#0094AB"         # solid-form / salt marks
+GRAY = "#B9C3CB"         # other listed patents
+GRAY_DARK = "#7F8D99"    # compound-patent dots (needs to read against the gray connector)
+TEXT_SECONDARY = "#4F6273"
+NAVY = "#092241"
 
 FORM_TYPES = ["SF", "Crystalline", "Salt", "Amorphous"]
 FORM_LABELS = {"SF": "Any solid form", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous"}
@@ -74,7 +76,7 @@ def form_share_chart(data):
         tooltip=[alt.Tooltip("Type:N"), alt.Tooltip("Drugs:Q", title="Drugs"),
                  alt.Tooltip("Share:Q", format=".0%", title="Share of drugs")],
     )
-    bars = base.mark_bar(color=BLUE, cornerRadiusEnd=4)
+    bars = base.mark_bar(color=TEAL, cornerRadiusEnd=4)
     labels = base.mark_text(align="left", dx=8, color=TEXT_SECONDARY, fontSize=13).encode(text="Label:N")
     return (bars + labels).properties(
         height=alt.Step(48),
@@ -110,7 +112,7 @@ def patents_per_drug_chart(data, order):
             x=alt.X("Patents:Q", stack=True, title="Orange Book-listed patents",
                     axis=alt.Axis(tickMinStep=1, format="d")),
             color=alt.Color("Category:N",
-                            scale=alt.Scale(domain=["Solid-form patents", "Other listed patents"], range=[BLUE, GRAY]),
+                            scale=alt.Scale(domain=["Solid-form patents", "Other listed patents"], range=[TEAL, GRAY]),
                             legend=alt.Legend(orient="top", title=None)),
             order=alt.Order("Category:N", sort="descending"),
             tooltip=[alt.Tooltip("Drug Name:N"), alt.Tooltip("Category:N"),
@@ -160,13 +162,13 @@ def expiry_gap_chart(data):
     lo = min(data["Compound"].min(), data["Solid form"].min()) - pd.DateOffset(months=6)
     hi = max(data["Compound"].max(), data["Solid form"].max()) + pd.DateOffset(months=24)
     x_scale = alt.Scale(domain=[lo.isoformat(), hi.isoformat()])
-    rule = alt.Chart(data).mark_rule(color=GRAY, strokeWidth=2).encode(y=y, x=alt.X("Compound:T", scale=x_scale), x2="Solid form:T")
+    rule = alt.Chart(data).mark_rule(color="#D9E2E8", strokeWidth=3).encode(y=y, x=alt.X("Compound:T", scale=x_scale), x2="Solid form:T")
     dots = alt.Chart(points).mark_circle(size=110, opacity=1).encode(
         y=y,
         x=alt.X("Date:T", title="Patent expiration (excluding pediatric exclusivity)", axis=alt.Axis(format="%Y"), scale=x_scale),
         color=alt.Color("Patent type:N",
                         scale=alt.Scale(domain=["Latest compound patent", "Latest solid-form patent"],
-                                        range=[BLUE_LIGHT, BLUE_DARK]),
+                                        range=[GRAY_DARK, TEAL]),
                         legend=alt.Legend(orient="top", title=None)),
         tooltip=[alt.Tooltip("Drug Name:N"), alt.Tooltip("Patent type:N"), alt.Tooltip("Patent:N"),
                  alt.Tooltip("Date:T", format="%b %d, %Y", title="Expires"),
@@ -206,7 +208,7 @@ def by_year_chart(data):
                  alt.Tooltip("Drugs:Q", title="Drugs with listed patents"),
                  alt.Tooltip("Share:Q", format=".0%")],
     )
-    bars = base.mark_bar(color=BLUE, cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+    bars = base.mark_bar(color=TEAL, cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
     labels = base.mark_text(dy=-8, color=TEXT_SECONDARY).encode(text="Label:N")
     return (bars + labels).properties(height=320, title=alt.TitleParams("Novel drugs with a listed solid-form patent, by approval year", offset=24))
 
@@ -287,7 +289,7 @@ def salt_over_time_chart(data, periods, granularity):
         x=x,
         y=alt.Y("Patents:Q", stack=True, title="Orange Book-listed patents issued",
                 axis=alt.Axis(tickMinStep=1, format="d")),
-        color=alt.Color("Series:N", scale=alt.Scale(domain=[SALT_SERIES, OTHER_SERIES], range=[BLUE, GRAY]),
+        color=alt.Color("Series:N", scale=alt.Scale(domain=[SALT_SERIES, OTHER_SERIES], range=[TEAL, GRAY]),
                         legend=alt.Legend(orient="top", title=None)),
         order=alt.Order("Series:N", sort="descending"),  # salt sits on the baseline
         tooltip=[alt.Tooltip("Period:N", title=f"Issue {granularity.lower()}"),
@@ -321,7 +323,7 @@ def _show(chart, table, filename, key):
         st.altair_chart(chart, use_container_width=True)
     c1, c2 = st.columns([1, 4])
     try:
-        c1.download_button("📥 Download PNG", data=_png(chart), file_name=filename,
+        c1.download_button("Download PNG", data=_png(chart), file_name=filename,
                            mime="image/png", key=f"png_{key}")
     except Exception as e:  # vl-convert missing or failed; the chart itself still shows
         c1.caption(f"PNG export unavailable: {e}")
@@ -329,47 +331,52 @@ def _show(chart, table, filename, key):
         st.dataframe(table, hide_index=True, width="stretch")
 
 
-def render_overview(df, not_in_ob, no_patents, years=None):
+def render_kpis(df, not_in_ob, no_patents):
     s = summary(df, not_in_ob, no_patents)
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Novel approvals", s["approvals"])
-    k2.metric("With listed patents", s["drugs"])
-    k3.metric("Listed patents", s["patents"], help="Unique patent numbers")
-    k4.metric("Drugs with a solid-form patent", f"{s['sf_drugs']} ({s['sf_share']:.0%})",
-              help="Share of drugs with listed patents")
-    note = "Counts reflect the reviewed flags in the table below."
+    k1.metric("Novel approvals", s["approvals"], border=True)
+    k2.metric("With listed patents", s["drugs"], border=True)
+    k3.metric("Listed patents", s["patents"], help="Unique patent numbers", border=True)
+    help_sf = ("Drugs with at least one listed patent flagged crystalline, amorphous or salt, "
+               "as a share of drugs with listed patents. Reflects review edits.")
     if s["unread"]:
-        note += f" {s['unread']} patent(s) could not be read and are not counted as solid-form patents."
-    st.caption(note)
+        help_sf += f" {s['unread']} patent(s) couldn't be read and aren't counted."
+    k4.metric("With a solid-form patent", f"{s['sf_drugs']} ({s['sf_share']:.0%})", help=help_sf, border=True)
 
+
+CHARTS = ["Solid-form share", "Salt patents over time", "Patents per drug", "Expiry: compound vs. solid form",
+          "By approval year"]
+
+
+def render_charts(df, years=None):
     years = sorted(years) if years else sorted(int(y) for y in df["Approval_Year"].unique())
-    tabs = ["Solid-form share", "Salt patents over time", "Patents per drug", "Compound vs. solid-form expiry"]
-    multi_year = len(years) > 1
-    if multi_year:
-        tabs.append("By approval year")
-    t = st.tabs(tabs)
+    options = CHARTS if len(years) > 1 else CHARTS[:-1]
+    choice = st.segmented_control("Chart", options, default=options[0], key="chart_choice",
+                                  label_visibility="collapsed") or options[0]
+    if choice not in options:
+        choice = options[0]
 
-    with t[0]:
+    if choice == "Solid-form share":
         data = form_share_data(df)
         _show(form_share_chart(data), data.drop(columns=["Label"]), "solid_form_share.png", "share")
         st.caption("A drug counts once per type if any of its listed patents is flagged. "
-                   "Any solid form = crystalline, amorphous or salt.")
-    with t[1]:
+                   "Any solid form means crystalline, amorphous or salt.")
+    elif choice == "Salt patents over time":
         default = default_granularity(df)
-        granularity = st.radio("Group by", ["Year", "Month"], index=["Year", "Month"].index(default),
-                               horizontal=True, key="salt_granularity")
+        granularity = st.segmented_control("Group by", ["Year", "Month"], default=default,
+                                           key="salt_granularity") or default
         data, periods, undated = salt_over_time_data(df, granularity)
         if data.empty:
-            st.info("No issue dates were found for these patents.")
+            st.info("No issue dates yet. Fetch again to read issue dates from Google Patents.")
         else:
             _show(salt_over_time_chart(data, periods, granularity), data[data["Series"] == SALT_SERIES]
                   .drop(columns=["Series", "Patents", "Date"]), "salt_patents_by_issue_date.png", "salt_time")
             note = ("Each patent counts once, in the period it issued, even if listed for several drugs. "
-                    "Blue = flagged Salt; gray = other listed patents for the same drugs.")
+                    "Teal marks patents flagged Salt; gray marks the other listed patents for the same drugs.")
             if undated:
-                note += f" {len(undated)} patent(s) without a readable issue date are not shown."
+                note += f" {len(undated)} patent(s) without a readable issue date aren't shown."
             st.caption(note)
-    with t[2]:
+    elif choice == "Patents per drug":
         data, order = patents_per_drug_data(df)
         if data.empty:
             st.info("No listed patents to chart.")
@@ -377,17 +384,17 @@ def render_overview(df, not_in_ob, no_patents, years=None):
             _show(patents_per_drug_chart(data, order), data, "patents_per_drug.png", "per_drug")
             if df["Drug Name"].nunique() > len(order):
                 st.caption(f"Top {len(order)} drugs by number of listed patents.")
-    with t[3]:
+    elif choice == "Expiry: compound vs. solid form":
         data = expiry_gap_data(df)
         if data.empty:
             st.info("No drug has both a compound patent and a solid-form patent listed.")
         else:
-            table = data.assign(**{"Compound": data["Compound"].dt.date, "Solid form": data["Solid form"].dt.date}).drop(columns=["Label"])
+            table = data.assign(**{"Compound": data["Compound"].dt.date,
+                                   "Solid form": data["Solid form"].dt.date}).drop(columns=["Label"])
             _show(expiry_gap_chart(data), table, "compound_vs_solid_form_expiry.png", "gap")
-            st.caption("Compound patent = drug-substance (DS) patent not flagged as a solid form. "
+            st.caption("Compound patent means a drug-substance (DS) patent not flagged as a solid form. "
                        "Each line runs from the drug's latest-expiring compound patent to its "
                        "latest-expiring solid-form patent; the label gives the difference in years.")
-    if multi_year:
-        with t[4]:
-            data = by_year_data(df)
-            _show(by_year_chart(data), data.drop(columns=["Label"]), "solid_form_by_year.png", "year")
+    else:
+        data = by_year_data(df)
+        _show(by_year_chart(data), data.drop(columns=["Label"]), "solid_form_by_year.png", "year")
