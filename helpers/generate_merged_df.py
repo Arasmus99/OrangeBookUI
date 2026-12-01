@@ -92,8 +92,14 @@ def scrape_fda_novel_approvals(year):
 
 
 def normalize(text):
-    """Matching key: lowercase letters and digits only."""
-    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+    """Matching key: the name without parentheticals, lowercase letters and digits only.
+
+    The Orange Book adds qualifiers that FDA's approvals list leaves out, such as
+    "LIFYORLI (COPACKAGED)" or "ALSUMA (AUTOINJECTOR)"; dropping the parenthetical
+    lets those match.
+    """
+    text = re.sub(r"\([^)]*\)", " ", str(text))
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
