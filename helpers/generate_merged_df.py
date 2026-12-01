@@ -134,7 +134,7 @@ SPECIFIC_SALT_NAMES = [
     "hydrochloride", "hydrobromide", "hydroiodide", "bisulfate", "hydrogen sulfate",
     "mesylate", "mesilate", "methanesulfonate", "esylate", "esilate", "ethanesulfonate",
     "edisylate", "besylate", "besilate", "benzenesulfonate", "tosylate", "tosilate",
-    "toluenesulfonate", "napsylate", "napadisylate", "naphthalenesulfonate", "camsylate",
+    "toluenesulfonate", "methylbenzenesulfonate", "napsylate", "napadisylate", "naphthalenesulfonate", "camsylate",
     "camphorsulfonate", "isethionate", "fumarate", "maleate", "tartrate", "bitartrate",
     "oxalate", "malonate", "pamoate", "embonate", "xinafoate", "hippurate", "orotate",
     "mandelate", "trifluoroacetate", "lactobionate", "gluceptate", "estolate", "polistirex",
@@ -164,6 +164,7 @@ SALT_PATTERNS = [
     (r"\bsalts?\s+of\b[^.;]{0,150}?\bwith\s+[\w\-]+(?:\s+[\w\-]+)?\s+acid\b", False),  # "salt of X with fumaric acid"
     (rf"\b{_SPECIFIC}\b", True),                                            # bare specific name
 ]
+BARE_NAME_PATTERN = len(SALT_PATTERNS) - 1
 # Checked against the end of each hit (the hit plus a few preceding words)
 SALT_EXCLUSIONS = [
     r"stearyl\s+fumarate",  # sodium stearyl fumarate (tablet lubricant)
@@ -224,16 +225,63 @@ def _find(patterns, text, exclusions=()):
     return hits
 
 
+# Any salt-like name, for counting how many appear together in one clause
+_SALT_TOKEN = re.compile(rf"\b{_ANY}\b|\b[\w\-]*sulfonate\b|\b\w+ic\s+acid\b", re.I)
+_LIST_CUE = re.compile(r"selected\s+from|group\s+consisting\s+of|one\s+or\s+more\s+of", re.I)
+
+
+def _is_salt_list(text, m):
+    """True when the salt name sits in a list of salts rather than naming one salt.
+
+    Looks at the clause around the match (bounded by "." or ";" followed by a space):
+    three or more different salt names, or two after "selected from" / "group consisting
+    of", read as a list, typical of genus boilerplate such as "wherein the salt is
+    selected from hydrochloride, mesylate, tosylate, ...".
+    """
+    starts = [b.end() for b in re.finditer(r"[.;](?=\s)", text[:m.start()])]
+    start = starts[-1] if starts else 0
+    stop = re.search(r"[.;](?=\s|$)", text[m.end():])
+    clause = text[start:m.end() + (stop.start() if stop else len(text))]
+    names = {t.group(0).lower() for t in _SALT_TOKEN.finditer(clause)}
+    return len(names) >= 3 or (len(names) >= 2 and bool(_LIST_CUE.search(clause)))
+
+
+_CONNECTORS = {"and", "or", "the", "a", "an", "of", "is", "are", "as", "its", "wherein", "from", "with",
+               "said", "which", "selected", "comprising", "consisting", "group", "be", "being", "to", "in"}
+
+
+def _names_a_compound(text, m):
+    """For a bare salt name, True when the word right before it looks like a compound.
+
+    "zongertinib ethanesulfonate" and "...benzamide hydrochloride" name a salt. The same
+    word after an item marker or a comma ("(v) 4-methylbenzenesulfonate, ethanesulfonate;")
+    is a substituent option, and after a word ending in -yl ("propyl 4-methylbenzenesulfonate")
+    it is an ester; neither is a salt.
+    """
+    token_start = text.rfind(" ", 0, m.start()) + 1       # include locants like "4-methyl"
+    before = text[:token_start].rstrip().rsplit(" ", 1)[-1] if text[:token_start].strip() else ""
+    if not before or before[-1] in ",;:(":
+        return False
+    if re.fullmatch(r"\(?[a-z0-9]{1,5}\)|[ivxlc]+\)|[a-z]\)", before, flags=re.I):   # (v), (a), (12), iv)
+        return False
+    word = before.rstrip(".").lower()
+    if word in _CONNECTORS or word.endswith("yl"):
+        return False
+    return True
+
+
 def _find_salts(text):
-    """Salt hits as (phrase, word just before the salt name or "")."""
+    """Salt hits as (phrase, word just before the salt name or "", part of a list of salts)."""
     hits = []
-    for pattern, name_first in SALT_PATTERNS:
+    for index, (pattern, name_first) in enumerate(SALT_PATTERNS):
         for m in re.finditer(pattern, text, flags=re.I):
+            if index == BARE_NAME_PATTERN and not _names_a_compound(text, m):
+                continue
             context = _context(text, m)
             if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in SALT_EXCLUSIONS):
                 continue
             previous = re.search(r"([a-z][a-z\-]*)\W*$", text[max(0, m.start() - 60):m.start()], flags=re.I) if name_first else None
-            hits.append((context, previous.group(1).lower() if previous else ""))
+            hits.append((context, previous.group(1).lower() if previous else "", _is_salt_list(text, m)))
     return hits
 
 
@@ -273,14 +321,22 @@ def classify_hits(hits, other_drugs=frozenset()):
     right after one of them ("metformin hydrochloride") is reported but not flagged.
     """
     crystalline, amorphous = hits["crystalline"], hits["amorphous"]
-    salt = [phrase for phrase, before in hits["salt"] if before not in other_drugs]
-    other_salt = [phrase for phrase, before in hits["salt"] if before and before in other_drugs]
+    salt, other_salt, listed = [], [], []
+    for hit in hits["salt"]:
+        phrase, before, in_list = (tuple(hit) + (False,))[:3]  # older cached entries have no list flag
+        if before and before in other_drugs:
+            other_salt.append(phrase)
+        elif in_list:
+            listed.append(phrase)
+        else:
+            salt.append(phrase)
     evidence = []
     for label, phrases in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt),
+                           ("Salt list, not flagged", listed),
                            ("Other drug's salt, not flagged", other_salt)):
         if phrases:
             evidence.append(f"{label}: " + " | ".join(_dedupe(phrases)))
-    if not salt and not other_salt and hits["generic_salt"]:
+    if not salt and not other_salt and not listed and hits["generic_salt"]:
         evidence.append("Salt: generic language only")
     return {
         "Crystalline": bool(crystalline),
