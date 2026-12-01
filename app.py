@@ -1,14 +1,21 @@
+import io
 import streamlit as st
 import re
 import pandas as pd
+from helpers.auth import require_login, logout
 from helpers.generate_merged_df import generate_merged_df
 from helpers.formatting import format_claims
 from datetime import datetime
 
 st.set_page_config(page_title="Novel Drug Search", layout="wide", initial_sidebar_state="expanded")
 
+# === Sign-in gate: nothing below runs for users who are not allowlisted ===
+user_email = require_login()
+
 # === Firm Logo ===
 st.sidebar.image("firm_logo.png", width='stretch')
+st.sidebar.caption(f"Signed in as **{user_email}**")
+st.sidebar.button("Sign out", on_click=logout)
 st.sidebar.markdown("---")
 
 # === Mode Selection ===
@@ -93,16 +100,17 @@ if "patent_df" in st.session_state and st.session_state["patent_df"] is not None
     else:
         filename = f"Patent_Data_{year_range[0]}_{year_range[1]}.xlsx"
 
-    with pd.ExcelWriter(filename, engine="xlsxwriter") as writer:
+    # Build the workbook in memory so simultaneous users never share a file on disk
+    excel_buffer = io.BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="xlsxwriter") as writer:
         edited_df.to_excel(writer, index=False, sheet_name="Patent Data")
 
-    with open(filename, "rb") as file:
-        st.download_button(
-            label="📥 Download Table as Excel",
-            data=file,
-            file_name=filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+    st.download_button(
+        label="📥 Download Table as Excel",
+        data=excel_buffer.getvalue(),
+        file_name=filename,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
     # === View Claims ===
     st.subheader("📑 View Patent Claims")
@@ -123,4 +131,3 @@ else:
 
 st.markdown("---")
 st.caption("© 2025 Barash Law LLC | Internal Use Only")
-
