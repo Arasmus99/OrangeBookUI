@@ -19,7 +19,7 @@ RETRYABLE = {429, 500, 502, 503, 504}
 
 OUTPUT_COLUMNS = [
     "Drug Name", "Active Ingredient", "Approval Date", "Patent Number",
-    "Expiration Date", "PED Expiration", "DS", "DP",
+    "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP",
     "SF", "Crystalline", "Amorphous", "Salt", "Form Evidence",
     "NDA Holder", "Assignee", "Lookup Status", "Claims",
 ]
@@ -273,23 +273,49 @@ def clean_claims(text):
     return unicodedata.normalize("NFKC", text)
 
 
+def _issue_date(soup):
+    """Grant date as YYYY-MM-DD, or "" if the page does not show one."""
+    found = None
+    # 1. Timeline event of type "granted"
+    for event in soup.find_all(attrs={"itemprop": "events"}):
+        kind = event.find(attrs={"itemprop": "type"})
+        when = event.find("time", attrs={"itemprop": "date"})
+        if kind and when and kind.get_text(strip=True).lower() == "granted":
+            found = when.get("datetime") or when.get_text(strip=True)
+            break
+    # 2. Dublin Core issue-date meta tag
+    if not found:
+        meta = soup.find("meta", attrs={"name": "DC.date", "scheme": "issue"})
+        found = meta.get("content") if meta else None
+    # 3. A granted document (kind B1/B2): its publication date is the issue date
+    if not found:
+        number = soup.find(attrs={"itemprop": "publicationNumber"})
+        when = soup.find("time", attrs={"itemprop": "publicationDate"})
+        if number and when and re.search(r"B\d$", number.get_text(strip=True)):
+            found = when.get("datetime") or when.get_text(strip=True)
+    date = pd.to_datetime(found, errors="coerce") if found else pd.NaT
+    return "" if pd.isna(date) else date.strftime("%Y-%m-%d")
+
+
 def parse_patent_google(patent_number, other_drugs=frozenset()):
     blank = {flag: None for flag in FLAG_COLUMNS}
     try:
         html = _fetch_patent_page(patent_number)
     except Exception as e:
-        return {**blank, "Form Evidence": "", "Assignee": "", "Claims": "",
+        return {**blank, "Form Evidence": "", "Assignee": "", "Claims": "", "Issue Date": "",
                 "Lookup Status": f"Failed: {e}"}
     soup = BeautifulSoup(html, "html.parser")
+    issued = _issue_date(soup)
     assignee_tag = soup.find("dd", itemprop="assigneeCurrent") or soup.find("dd", itemprop="assigneeOriginal")
     assignee = assignee_tag.get_text(strip=True) if assignee_tag else "Unknown"
     claims_block = soup.find("section", itemprop="claims")
     claims = clean_claims(claims_block.get_text(separator=" ", strip=True)) if claims_block else ""
     claims = re.sub(r"^claims\s*(?:\(\d+\))?\s*:?\s*", "", claims, flags=re.I)  # drop "Claims (20)" header
     if not claims:
-        return {**blank, "Form Evidence": "", "Assignee": assignee, "Claims": "",
+        return {**blank, "Form Evidence": "", "Assignee": assignee, "Claims": "", "Issue Date": issued,
                 "Lookup Status": "No claims found on Google Patents"}
-    return {**classify_claims(claims, other_drugs), "Assignee": assignee, "Claims": claims, "Lookup Status": "OK"}
+    return {**classify_claims(claims, other_drugs), "Assignee": assignee, "Claims": claims,
+            "Issue Date": issued, "Lookup Status": "OK"}
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +367,7 @@ def generate_merged_df(year, progress=None):
             progress(i, len(patents), patent)
         own_words = drug_name_words(result.loc[result["Patent Number"] == patent, "Active Ingredient"])
         lookups[patent] = parse_patent_google(patent, frozenset(all_drug_words - own_words))
-    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Lookup Status", "Claims"]:
+    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Issue Date", "Lookup Status", "Claims"]:
         result[field] = result["Patent Number"].map(lambda p: lookups[p][field])
     for field in FLAG_COLUMNS:
         result[field] = result[field].astype("boolean")
