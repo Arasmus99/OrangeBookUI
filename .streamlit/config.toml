@@ -1,0 +1,48 @@
+[server]
+# Serves the static/ folder, which holds the Public Sans font files
+enableStaticServing = true
+
+# Barash Law brand theme. Colors come from the firm logo:
+# navy #092241 (text), teal #22B0BE (accent); #0E7C8B is a darker teal that keeps
+# white button text readable.
+
+[theme]
+base = "light"
+primaryColor = "#0E7C8B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F6F8"
+textColor = "#092241"
+linkColor = "#0E7C8B"
+borderColor = "#D9E2E8"
+showWidgetBorder = true
+baseRadius = "small"
+font = "Public Sans"
+headingFont = "Public Sans"
+headingFontWeights = [800, 700, 650, 600, 600, 600]
+dataframeHeaderBackgroundColor = "#F2F6F8"
+
+# Public Sans (SIL Open Font License, see static/PublicSans-OFL.txt), served from this app
+
+[[theme.fontFaces]]
+family = "Public Sans"
+url = "app/static/public-sans-latin-400-normal.woff2"
+weight = 400
+
+[[theme.fontFaces]]
+family = "Public Sans"
+url = "app/static/public-sans-latin-600-normal.woff2"
+weight = 600
+
+[[theme.fontFaces]]
+family = "Public Sans"
+url = "app/static/public-sans-latin-700-normal.woff2"
+weight = 700
+
+[[theme.fontFaces]]
+family = "Public Sans"
+url = "app/static/public-sans-latin-800-normal.woff2"
+weight = 800
+
+[theme.sidebar]
+backgroundColor = "#F2F6F8"
+secondaryBackgroundColor = "#FFFFFF"
