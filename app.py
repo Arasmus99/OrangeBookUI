@@ -35,7 +35,7 @@ else:
 if st.sidebar.button("Fetch and Analyze Patents"):
     with st.spinner("Fetching and analyzing data. This may take several minutes..."):
         try:
-            for key in ("patent_df", "not_in_orange_book", "no_patents_listed"):
+            for key in ("patent_df", "not_in_orange_book", "no_patents_listed", "fetched_years"):
                 st.session_state.pop(key, None)
 
             status = st.sidebar.empty()
@@ -58,6 +58,7 @@ if st.sidebar.button("Fetch and Analyze Patents"):
             st.session_state["patent_df"] = df
             st.session_state["not_in_orange_book"] = not_in_ob
             st.session_state["no_patents_listed"] = no_patents
+            st.session_state["fetched_years"] = years
             st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
             st.success("✅ Data fetched and analyzed successfully.")
         except Exception as e:
@@ -76,7 +77,7 @@ st.caption("Automated extraction and analysis of novel drugs with therapeutic eq
 
 if "patent_df" in st.session_state and st.session_state["patent_df"] is not None:
     df = st.session_state["patent_df"]
-    for col, default in (("Lookup Status", "OK"), ("Form Evidence", ""), ("Claims", ""), ("SF", None),
+    for col, default in (("Lookup Status", "OK"), ("Form Evidence", ""), ("Claims", ""), ("Issue Date", ""), ("SF", None),
                          ("Crystalline", None), ("Amorphous", None), ("Salt", None)):
         if col not in df.columns:
             df[col] = default
@@ -107,7 +108,7 @@ if "patent_df" in st.session_state and st.session_state["patent_df"] is not None
     # === Overview charts (built from the full table, including review edits) ===
     st.subheader("📊 Overview")
     try:
-        render_overview(df, not_in_ob, no_patents)
+        render_overview(df, not_in_ob, no_patents, st.session_state.get("fetched_years"))
     except Exception as e:  # a chart problem should never hide the table below
         st.warning(f"Charts unavailable: {e}")
 
