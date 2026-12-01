@@ -12,7 +12,7 @@ import streamlit as st
 
 # Lowercase; matching ignores case and surrounding spaces
 ALLOWED_EMAILS = {
-    "jordan.russell@ebarashlaw.com",
+    "jordan.russell@ebarashlaw.com", "eyal.barash@ebarashlaw.com",
 }
 
 
@@ -28,16 +28,21 @@ def require_login():
     if st.session_state.get("user_email"):
         return st.session_state["user_email"]
 
-    st.title("🔬 The Orange Bookinator")
-    with st.form("login"):
-        email = st.text_input("Work email")
-        submitted = st.form_submit_button("Enter", type="primary")
-
-    if submitted:
-        email = email.strip().lower()
-        if email in ALLOWED_EMAILS:
-            st.session_state["user_email"] = email
-            st.rerun()
-        st.error("That email is not authorized to use this app.")
+    _, middle, _ = st.columns([1, 1.1, 1])
+    with middle:
+        st.write("")
+        st.markdown('<div class="ob-title">Orange Bookinator</div><div class="ob-rule"></div>'
+                    '<p class="ob-lede">Sign in with your Barash Law email address.</p>',
+                    unsafe_allow_html=True)
+        st.write("")
+        with st.form("login"):
+            email = st.text_input("Email", placeholder="name@ebarashlaw.com")
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+        if submitted:
+            email = email.strip().lower()
+            if email in ALLOWED_EMAILS:
+                st.session_state["user_email"] = email
+                st.rerun()
+            st.error("This email doesn't have access. Ask the app administrator to add it.")
 
     st.stop()
