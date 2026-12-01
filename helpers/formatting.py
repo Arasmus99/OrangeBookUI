@@ -1,24 +1,303 @@
-def format_claims(text):
-    # Remove initial 'claims' header if present
-    lowered = text.lower()
-    if lowered.startswith("claims"):
-        text = text[text.find(":") + 1:].strip() if ":" in text else text[text.find(")") + 1:].strip()
+import io
+import re
+import time
+import zipfile
+import unicodedata
+from datetime import datetime
 
-    # Split text into claims using ' n. ' pattern
-    parts = []
-    temp = text.split()
-    current_claim = []
-    for word in temp:
-        if word[:-1].isdigit() and word.endswith('.'):
-            if current_claim:
-                parts.append(' '.join(current_claim).strip())
-            current_claim = [word]
+import ftfy
+import pandas as pd
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"}
+TIMEOUT = 30  # seconds per request
+FIRST_YEAR = 2021
+ORANGE_BOOK_URL = "https://www.fda.gov/media/76860/download?attachment"
+RETRYABLE = {429, 500, 502, 503, 504}
+
+OUTPUT_COLUMNS = [
+    "Drug Name", "Active Ingredient", "Approval Date", "Patent Number",
+    "Expiration Date", "PED Expiration", "DS", "DP",
+    "SF", "Crystalline", "Amorphous", "Salt", "Form Evidence",
+    "NDA Holder", "Assignee", "Lookup Status", "Claims",
+]
+FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt"]
+
+
+# ---------------------------------------------------------------------------
+# Web requests
+# ---------------------------------------------------------------------------
+
+def _get(url, retries=3):
+    """GET with a timeout, retrying timeouts, rate limits and server errors."""
+    last_error = None
+    for attempt in range(retries):
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        except requests.RequestException as e:
+            last_error = e
         else:
-            current_claim.append(word)
-    if current_claim:
-        parts.append(' '.join(current_claim).strip())
+            if response.status_code == 200:
+                return response
+            last_error = requests.HTTPError(f"HTTP {response.status_code}")
+            if response.status_code not in RETRYABLE:
+                break
+        if attempt < retries - 1:
+            time.sleep(2 ** attempt)
+    raise last_error
 
-    # ✅ Use *real* newlines:
-    formatted = "\n\n".join(parts)
 
-    return formatted.strip()
+# ---------------------------------------------------------------------------
+# FDA novel approvals and Orange Book
+# ---------------------------------------------------------------------------
+
+def scrape_fda_novel_approvals(year):
+    last_year = datetime.now().year
+    if not FIRST_YEAR <= year <= last_year:
+        raise ValueError(f"Year must be between {FIRST_YEAR} and {last_year}.")
+    url = f"https://www.fda.gov/drugs/novel-drug-approvals-fda/novel-drug-approvals-{year}"
+    soup = BeautifulSoup(_get(url).content, "html.parser")
+    table = soup.find("table")
+    if table is None:
+        raise ValueError(f"No approvals table found on FDA's {year} page.")
+    # pandas 3 no longer accepts a literal HTML string; wrap it in StringIO
+    fda_df = pd.read_html(io.StringIO(str(table)))[0]
+    fda_df.columns = [" ".join(str(col).split()) for col in fda_df.columns]
+    if "Drug Name" not in fda_df.columns:
+        raise ValueError(f"FDA's {year} table has no 'Drug Name' column (found: {list(fda_df.columns)}).")
+    if "Approval Date" not in fda_df.columns:
+        fda_df["Approval Date"] = None
+    return fda_df.dropna(subset=["Drug Name"])
+
+
+def normalize(text):
+    """Matching key: lowercase letters and digits only."""
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def load_orange_book():
+    """Download the Orange Book once a day and read it in memory (no files on disk)."""
+    response = _get(ORANGE_BOOK_URL)
+    with zipfile.ZipFile(io.BytesIO(response.content)) as z:
+        names = {name.lower(): name for name in z.namelist()}
+        read = lambda name: pd.read_csv(z.open(names[name]), sep="~", dtype=str, encoding_errors="replace")
+        products_df = read("products.txt")
+        patents_df = read("patent.txt")
+    for df in (products_df, patents_df):
+        df["Appl_No"] = df["Appl_No"].astype(str).str.strip()
+        df["Product_No"] = df["Product_No"].astype(str).str.strip()
+    for col in ("Drug_Substance_Flag", "Drug_Product_Flag"):
+        patents_df[col] = patents_df[col].fillna("").str.strip().str.upper().eq("Y")
+    patents_df["Patent_No"] = patents_df["Patent_No"].astype(str).str.strip()
+    # Pediatric exclusivity is listed as a repeat row with "*PED" after the patent number
+    patents_df["PED"] = patents_df["Patent_No"].str.upper().str.endswith("*PED")
+    patents_df["Patent_No"] = patents_df["Patent_No"].str.replace(r"\*PED$", "", regex=True, flags=re.I)
+    return products_df, patents_df
+
+
+# ---------------------------------------------------------------------------
+# Solid-form classification of claim text
+# ---------------------------------------------------------------------------
+
+# Salt names that almost never appear in claims except as the drug's own salt form.
+# A bare mention ("vortioxetine hydrobromide") is enough to flag.
+SPECIFIC_SALT_NAMES = [
+    "hydrochloride", "dihydrochloride", "monohydrochloride", "hydrobromide", "hydroiodide",
+    "bisulfate", "hemisulfate", "mesylate", "mesilate", "dimesylate", "methanesulfonate",
+    "esylate", "esilate", "ethanesulfonate", "edisylate", "besylate", "besilate",
+    "benzenesulfonate", "tosylate", "tosilate", "toluenesulfonate", "napsylate",
+    "napadisylate", "naphthalenesulfonate", "camsylate", "camphorsulfonate", "isethionate",
+    "fumarate", "hemifumarate", "maleate", "tartrate", "bitartrate", "hemitartrate",
+    "oxalate", "malonate", "pamoate", "embonate", "xinafoate", "hippurate", "orotate",
+    "mandelate", "trifluoroacetate", "benzathine",
+]
+# Names that also appear as excipients, buffers or counterions in formulation claims
+# (sodium stearyl fumarate, magnesium stearate, phosphate buffer, HPMC acetate succinate...).
+# These flag only when tied to the word "salt" ("sodium salt", "the salt is the citrate").
+COMMON_ION_NAMES = [
+    "sodium", "disodium", "potassium", "dipotassium", "calcium", "hemicalcium", "magnesium",
+    "lithium", "zinc", "ammonium", "choline", "lysine", "arginine", "meglumine",
+    "tromethamine", "diethylamine", "olamine", "chloride", "sulfate", "sulphate", "phosphate",
+    "acetate", "citrate", "lactate", "succinate", "malate", "gluconate", "benzoate",
+    "salicylate", "nitrate", "stearate", "adipate", "aspartate", "glutamate", "formate",
+    "propionate", "carbonate", "bicarbonate",
+]
+ALL_SALT_NAMES = SPECIFIC_SALT_NAMES + COMMON_ION_NAMES
+_SPECIFIC = "|".join(SPECIFIC_SALT_NAMES)
+_ANY = "|".join(ALL_SALT_NAMES)
+
+SALT_PATTERNS = [
+    rf"\b(?:{_ANY})\s+salts?\b",                                         # "sodium salt", "fumarate salt"
+    rf"\bsalts?\s+(?:is|are|being|which is)\s+(?:a|an|the)?\s*(?:{_ANY})\b",  # "the salt is the citrate"
+    r"\b[\w\-]+\s+acid\s+(?:addition\s+)?salts?\b",                      # "maleic acid salt"
+    r"\bsalts?\s+of\b[^.;]{0,150}?\bwith\s+[\w\-]+(?:\s+[\w\-]+)?\s+acid\b",  # "salt of X with fumaric acid"
+    rf"\b(?:{_SPECIFIC})\b",                                             # bare specific name
+]
+# Checked against the end of each hit (the hit plus a few preceding words)
+SALT_EXCLUSIONS = [
+    r"stearyl\s+fumarate",  # sodium stearyl fumarate (tablet lubricant)
+    # generic boilerplate: "pharmaceutically acceptable acid addition salt", "an acid salt"
+    r"\b(?:acceptable|suitable|physiologically|pharmaceutical|inorganic|organic|mineral|"
+    r"an?|the|or|and|its|thereof)\s+acid\s+(?:addition\s+)?salts?",
+]
+GENERIC_SALT = r"\bsalts?\b"
+
+CRYSTALLINE_PATTERNS = [
+    r"(?<!non-)(?<!non )\bcrystalline\b",  # word boundary skips "microcrystalline cellulose"
+    r"\bcrystal(?:line)?\s+forms?\b",
+    r"\bpolymorph(?:s|ic)?\b",
+    r"\bco-?crystals?\b",
+    r"\bx-?ray\s+powder\s+diffraction\b",
+    r"\b(?:xrpd|pxrd)\b",
+    r"\b(?:2|two)\s*-?\s*(?:θ|theta)\b",
+]
+AMORPHOUS_PATTERNS = [
+    r"\bamorphous\b(?!\s+(?:silica|silicon|colloidal))",  # skip amorphous silica excipient
+    r"\bnon[\s-]?crystalline\b",
+    r"\b(?:solid|spray[\s-]dried)\s+dispersions?\b",
+]
+
+
+def _find(patterns, text, exclusions=()):
+    hits = []
+    for pattern in patterns:
+        for m in re.finditer(pattern, text, flags=re.I):
+            # Show a few words before the match so the reviewer sees what it attaches to
+            start = text.rfind(" ", 0, max(0, m.start() - 25)) + 1
+            context = " ".join(text[start:m.end()].split())
+            if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in exclusions):
+                continue
+            hits.append(context)
+    return hits
+
+
+def _dedupe(items, limit=6):
+    """Drop repeats and phrases already contained in a longer phrase."""
+    lowered = [item.lower() for item in items]
+    out = []
+    for i, item in enumerate(items):
+        key = lowered[i]
+        if key in lowered[:i]:
+            continue
+        if any(key != other and key in other for other in lowered):
+            continue
+        out.append(item)
+    return out[:limit]
+
+
+def classify_claims(claims):
+    """Flag solid-form claim language and return the phrases that triggered each flag."""
+    crystalline = _find(CRYSTALLINE_PATTERNS, claims)
+    amorphous = _find(AMORPHOUS_PATTERNS, claims)
+    salt = _find(SALT_PATTERNS, claims, SALT_EXCLUSIONS)
+    evidence = []
+    for label, hits in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt)):
+        if hits:
+            evidence.append(f"{label}: " + " | ".join(_dedupe(hits)))
+    if not salt and re.search(GENERIC_SALT, claims, flags=re.I):
+        evidence.append("Salt: generic language only")
+    return {
+        "Crystalline": bool(crystalline),
+        "Amorphous": bool(amorphous),
+        "Salt": bool(salt),
+        "SF": bool(crystalline or amorphous or salt),
+        "Form Evidence": "; ".join(evidence),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Google Patents
+# ---------------------------------------------------------------------------
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
+def _fetch_patent_page(patent_number):
+    """Fetch a Google Patents page. Raises on failure, so failures are not cached."""
+    time.sleep(1)  # pace uncached requests to avoid Google rate limits
+    response = _get(f"https://patents.google.com/patent/US{patent_number}/en")
+    return response.content.decode("utf-8", errors="replace")
+
+
+def clean_claims(text):
+    text = ftfy.fix_text(text)
+    for dash in ["‐", "‑", "‒", "–", "—", "−"]:
+        text = text.replace(dash, "-")
+    return unicodedata.normalize("NFKC", text)
+
+
+def parse_patent_google(patent_number):
+    blank = {flag: None for flag in FLAG_COLUMNS}
+    try:
+        html = _fetch_patent_page(patent_number)
+    except Exception as e:
+        return {**blank, "Form Evidence": "", "Assignee": "", "Claims": "",
+                "Lookup Status": f"Failed: {e}"}
+    soup = BeautifulSoup(html, "html.parser")
+    assignee_tag = soup.find("dd", itemprop="assigneeCurrent") or soup.find("dd", itemprop="assigneeOriginal")
+    assignee = assignee_tag.get_text(strip=True) if assignee_tag else "Unknown"
+    claims_block = soup.find("section", itemprop="claims")
+    claims = clean_claims(claims_block.get_text(separator=" ", strip=True)) if claims_block else ""
+    claims = re.sub(r"^claims\s*(?:\(\d+\))?\s*:?\s*", "", claims, flags=re.I)  # drop "Claims (20)" header
+    if not claims:
+        return {**blank, "Form Evidence": "", "Assignee": assignee, "Claims": "",
+                "Lookup Status": "No claims found on Google Patents"}
+    return {**classify_claims(claims), "Assignee": assignee, "Claims": claims, "Lookup Status": "OK"}
+
+
+# ---------------------------------------------------------------------------
+# Main pipeline
+# ---------------------------------------------------------------------------
+
+def generate_merged_df(year, progress=None):
+    """One row per (novel drug, Orange Book patent) for FDA approvals in `year`.
+
+    df.attrs["not_in_orange_book"]: approvals with no Orange Book product (usually biologics).
+    df.attrs["no_patents_listed"]: approvals in the Orange Book with no listed patents.
+    """
+    fda_df = scrape_fda_novel_approvals(year)
+    products_df, patents_df = load_orange_book()
+
+    fda = fda_df[["Drug Name", "Approval Date"]].copy()
+    fda["key"] = fda["Drug Name"].map(normalize)
+    products = products_df.assign(key=products_df["Trade_Name"].map(normalize))
+    matched = products.merge(fda, on="key", how="inner")
+    merged = matched.merge(patents_df, on=["Appl_No", "Product_No"], how="inner")
+
+    not_in_ob = sorted(set(fda["Drug Name"]) - set(matched["Drug Name"]))
+    no_patents = sorted(set(matched["Drug Name"]) - set(merged["Drug Name"]))
+
+    # Collapse strengths, use codes and *PED repeats to one row per drug + patent
+    merged["base_exp"] = merged["Patent_Expire_Date_Text"].where(~merged["PED"])
+    merged["ped_exp"] = merged["Patent_Expire_Date_Text"].where(merged["PED"])
+    result = (
+        merged.groupby(["Drug Name", "Patent_No"], sort=False)
+        .agg(**{
+            "Active Ingredient": ("Ingredient", "first"),
+            "Approval Date": ("Approval Date", "first"),
+            "Expiration Date": ("base_exp", "first"),
+            "PED Expiration": ("ped_exp", "first"),
+            "DS": ("Drug_Substance_Flag", "any"),
+            "DP": ("Drug_Product_Flag", "any"),
+            "NDA Holder": ("Applicant_Full_Name", "first"),
+        })
+        .reset_index()
+        .rename(columns={"Patent_No": "Patent Number"})
+    )
+
+    patents = list(result["Patent Number"].unique())
+    lookups = {}
+    for i, patent in enumerate(patents, start=1):
+        if progress:
+            progress(i, len(patents), patent)
+        lookups[patent] = parse_patent_google(patent)
+    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Lookup Status", "Claims"]:
+        result[field] = result["Patent Number"].map(lambda p: lookups[p][field])
+    for field in FLAG_COLUMNS:
+        result[field] = result[field].astype("boolean")
+
+    result = result.reindex(columns=OUTPUT_COLUMNS)
+    result.attrs["not_in_orange_book"] = not_in_ob
+    result.attrs["no_patents_listed"] = no_patents
+    return result
