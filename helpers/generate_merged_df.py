@@ -21,9 +21,28 @@ OUTPUT_COLUMNS = [
     "Drug Name", "Active Ingredient", "Approval Date", "Patent Number",
     "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP",
     "SF", "Crystalline", "Amorphous", "Salt", "Form Evidence",
-    "NDA Holder", "Assignee", "Lookup Status", "Claims",
+    "NDA Holder", "Assignee", "Lookup Status", "Google Patents",
 ]
 FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt"]
+
+
+# ---------------------------------------------------------------------------
+# Logging: lines appear in Streamlit Cloud's "Manage app" log panel
+# ---------------------------------------------------------------------------
+
+def memory_mb():
+    """Current memory use of this process in MB (Linux), or None."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        return None
+
+
+def log(message):
+    print(f"[orangebook {datetime.now():%H:%M:%S} | {memory_mb()} MB] {message}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -199,20 +218,17 @@ def _find(patterns, text, exclusions=()):
     return hits
 
 
-def _find_salts(text, other_drugs):
-    """Salt hits split into (this drug's salts, other drugs' salts)."""
-    own, other = [], []
+def _find_salts(text):
+    """Salt hits as (phrase, word just before the salt name or "")."""
+    hits = []
     for pattern, name_first in SALT_PATTERNS:
         for m in re.finditer(pattern, text, flags=re.I):
             context = _context(text, m)
             if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in SALT_EXCLUSIONS):
                 continue
             previous = re.search(r"([a-z][a-z\-]*)\W*$", text[max(0, m.start() - 60):m.start()], flags=re.I) if name_first else None
-            if previous and previous.group(1).lower() in other_drugs:
-                other.append(context)
-            else:
-                own.append(context)
-    return own, other
+            hits.append((context, previous.group(1).lower() if previous else ""))
+    return hits
 
 
 def _dedupe(items, limit=6):
@@ -229,21 +245,36 @@ def _dedupe(items, limit=6):
     return out[:limit]
 
 
+def extract_form_hits(claims):
+    """Short phrases matching solid-form language. The claims text itself is not kept."""
+    return {
+        "crystalline": _find(CRYSTALLINE_PATTERNS, claims),
+        "amorphous": _find(AMORPHOUS_PATTERNS, claims),
+        "salt": _find_salts(claims),
+        "generic_salt": bool(re.search(GENERIC_SALT, claims, flags=re.I)),
+    }
+
+
 def classify_claims(claims, other_drugs=frozenset()):
-    """Flag solid-form claim language and return the phrases that triggered each flag.
+    """Flag solid-form claim language and return the phrases that triggered each flag."""
+    return classify_hits(extract_form_hits(claims), other_drugs)
+
+
+def classify_hits(hits, other_drugs=frozenset()):
+    """Turn extracted phrases into flags and evidence.
 
     other_drugs: names of marketed drugs other than the patent's own drug. A salt named
     right after one of them ("metformin hydrochloride") is reported but not flagged.
     """
-    crystalline = _find(CRYSTALLINE_PATTERNS, claims)
-    amorphous = _find(AMORPHOUS_PATTERNS, claims)
-    salt, other_salt = _find_salts(claims, other_drugs)
+    crystalline, amorphous = hits["crystalline"], hits["amorphous"]
+    salt = [phrase for phrase, before in hits["salt"] if before not in other_drugs]
+    other_salt = [phrase for phrase, before in hits["salt"] if before and before in other_drugs]
     evidence = []
-    for label, hits in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt),
-                        ("Other drug's salt, not flagged", other_salt)):
-        if hits:
-            evidence.append(f"{label}: " + " | ".join(_dedupe(hits)))
-    if not salt and not other_salt and re.search(GENERIC_SALT, claims, flags=re.I):
+    for label, phrases in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt),
+                           ("Other drug's salt, not flagged", other_salt)):
+        if phrases:
+            evidence.append(f"{label}: " + " | ".join(_dedupe(phrases)))
+    if not salt and not other_salt and hits["generic_salt"]:
         evidence.append("Salt: generic language only")
     return {
         "Crystalline": bool(crystalline),
@@ -257,14 +288,6 @@ def classify_claims(claims, other_drugs=frozenset()):
 # ---------------------------------------------------------------------------
 # Google Patents
 # ---------------------------------------------------------------------------
-
-@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
-def _fetch_patent_page(patent_number):
-    """Fetch a Google Patents page. Raises on failure, so failures are not cached."""
-    time.sleep(1)  # pace uncached requests to avoid Google rate limits
-    response = _get(f"https://patents.google.com/patent/US{patent_number}/en")
-    return response.content.decode("utf-8", errors="replace")
-
 
 def clean_claims(text):
     text = ftfy.fix_text(text)
@@ -297,25 +320,43 @@ def _issue_date(soup):
     return "" if pd.isna(date) else date.strftime("%Y-%m-%d")
 
 
-def parse_patent_google(patent_number, other_drugs=frozenset()):
-    blank = {flag: None for flag in FLAG_COLUMNS}
+@st.cache_data(ttl=7 * 24 * 3600, max_entries=5000, show_spinner=False)
+def _lookup_patent(patent_number):
+    """Fetch one Google Patents page and keep only the fields the app uses.
+
+    The claims are read once for solid-form phrases and then discarded; only the
+    assignee, issue date and matched phrases are cached. Raises on failure, so
+    failures are not cached.
+    """
+    time.sleep(1)  # pace uncached requests to avoid Google rate limits
+    response = _get(f"https://patents.google.com/patent/US{patent_number}/en")
     try:
-        html = _fetch_patent_page(patent_number)
-    except Exception as e:
-        return {**blank, "Form Evidence": "", "Assignee": "", "Claims": "", "Issue Date": "",
-                "Lookup Status": f"Failed: {e}"}
-    soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(response.content, "lxml")
+    except Exception:
+        soup = BeautifulSoup(response.content, "html.parser")
     issued = _issue_date(soup)
     assignee_tag = soup.find("dd", itemprop="assigneeCurrent") or soup.find("dd", itemprop="assigneeOriginal")
     assignee = assignee_tag.get_text(strip=True) if assignee_tag else "Unknown"
     claims_block = soup.find("section", itemprop="claims")
     claims = clean_claims(claims_block.get_text(separator=" ", strip=True)) if claims_block else ""
     claims = re.sub(r"^claims\s*(?:\(\d+\))?\s*:?\s*", "", claims, flags=re.I)  # drop "Claims (20)" header
-    if not claims:
-        return {**blank, "Form Evidence": "", "Assignee": assignee, "Claims": "", "Issue Date": issued,
-                "Lookup Status": "No claims found on Google Patents"}
-    return {**classify_claims(claims, other_drugs), "Assignee": assignee, "Claims": claims,
-            "Issue Date": issued, "Lookup Status": "OK"}
+    soup.decompose()
+    return {"Assignee": assignee, "Issue Date": issued,
+            "hits": extract_form_hits(claims) if claims else None}
+
+
+def parse_patent_google(patent_number, other_drugs=frozenset()):
+    blank = {flag: None for flag in FLAG_COLUMNS}
+    try:
+        page = _lookup_patent(patent_number)
+    except Exception as e:
+        log(f"US{patent_number}: lookup failed ({e})")
+        return {**blank, "Form Evidence": "", "Assignee": "", "Issue Date": "",
+                "Lookup Status": f"Failed: {e}"}
+    found = {"Assignee": page["Assignee"], "Issue Date": page["Issue Date"]}
+    if page["hits"] is None:
+        return {**blank, "Form Evidence": "", **found, "Lookup Status": "No claims found on Google Patents"}
+    return {**classify_hits(page["hits"], other_drugs), **found, "Lookup Status": "OK"}
 
 
 # ---------------------------------------------------------------------------
@@ -328,8 +369,11 @@ def generate_merged_df(year, progress=None):
     df.attrs["not_in_orange_book"]: approvals with no Orange Book product (usually biologics).
     df.attrs["no_patents_listed"]: approvals in the Orange Book with no listed patents.
     """
+    log(f"{year}: start")
     fda_df = scrape_fda_novel_approvals(year)
+    log(f"{year}: FDA table read ({len(fda_df)} approvals)")
     products_df, patents_df = load_orange_book()
+    log(f"{year}: Orange Book loaded")
 
     fda = fda_df[["Drug Name", "Approval Date"]].copy()
     fda["key"] = fda["Drug Name"].map(normalize)
@@ -365,14 +409,18 @@ def generate_merged_df(year, progress=None):
     for i, patent in enumerate(patents, start=1):
         if progress:
             progress(i, len(patents), patent)
+        if i == 1 or i % 25 == 0 or i == len(patents):
+            log(f"{year}: patent {i} of {len(patents)} (US{patent})")
         own_words = drug_name_words(result.loc[result["Patent Number"] == patent, "Active Ingredient"])
         lookups[patent] = parse_patent_google(patent, frozenset(all_drug_words - own_words))
-    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Issue Date", "Lookup Status", "Claims"]:
+    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Issue Date", "Lookup Status"]:
         result[field] = result["Patent Number"].map(lambda p: lookups[p][field])
     for field in FLAG_COLUMNS:
         result[field] = result[field].astype("boolean")
+    result["Google Patents"] = "https://patents.google.com/patent/US" + result["Patent Number"] + "/en"
 
     result = result.reindex(columns=OUTPUT_COLUMNS)
+    log(f"{year}: done ({len(result)} rows)")
     result.attrs["not_in_orange_book"] = not_in_ob
     result.attrs["no_patents_listed"] = no_patents
     return result
