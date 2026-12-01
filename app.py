@@ -4,6 +4,7 @@ import pandas as pd
 from helpers.auth import require_login, logout
 from helpers.generate_merged_df import generate_merged_df, FLAG_COLUMNS
 from helpers.formatting import format_claims
+from helpers.charts import render_overview
 from datetime import datetime
 
 st.set_page_config(page_title="Novel Drug Search", layout="wide", initial_sidebar_state="expanded")
@@ -102,6 +103,13 @@ if "patent_df" in st.session_state and st.session_state["patent_df"] is not None
             if no_patents:
                 st.markdown("**In the Orange Book with no listed patents:**")
                 st.write(", ".join(no_patents))
+
+    # === Overview charts (built from the full table, including review edits) ===
+    st.subheader("📊 Overview")
+    try:
+        render_overview(df, not_in_ob, no_patents)
+    except Exception as e:  # a chart problem should never hide the table below
+        st.warning(f"Charts unavailable: {e}")
 
     # === Editable Table ===
     # Only the solid-form flags are editable. SF updates automatically from the other three.
