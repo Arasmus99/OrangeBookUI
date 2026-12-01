@@ -6,3 +6,4 @@ requests
 beautifulsoup4
 lxml
 ftfy
+vl-convert-python
