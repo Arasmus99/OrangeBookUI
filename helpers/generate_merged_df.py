@@ -102,39 +102,42 @@ def load_orange_book():
 # Solid-form classification of claim text
 # ---------------------------------------------------------------------------
 
-# Salt names that almost never appear in claims except as the drug's own salt form.
+# Salt names that almost never appear in claims except as a drug's own salt form.
 # A bare mention ("vortioxetine hydrobromide") is enough to flag.
+# Multiplicity prefixes are matched automatically: dihydrochloride, ditosylate, hemifumarate...
 SPECIFIC_SALT_NAMES = [
-    "hydrochloride", "dihydrochloride", "monohydrochloride", "hydrobromide", "hydroiodide",
-    "bisulfate", "hemisulfate", "mesylate", "mesilate", "dimesylate", "methanesulfonate",
-    "esylate", "esilate", "ethanesulfonate", "edisylate", "besylate", "besilate",
-    "benzenesulfonate", "tosylate", "tosilate", "toluenesulfonate", "napsylate",
-    "napadisylate", "naphthalenesulfonate", "camsylate", "camphorsulfonate", "isethionate",
-    "fumarate", "hemifumarate", "maleate", "tartrate", "bitartrate", "hemitartrate",
+    "hydrochloride", "hydrobromide", "hydroiodide", "bisulfate", "hydrogen sulfate",
+    "mesylate", "mesilate", "methanesulfonate", "esylate", "esilate", "ethanesulfonate",
+    "edisylate", "besylate", "besilate", "benzenesulfonate", "tosylate", "tosilate",
+    "toluenesulfonate", "napsylate", "napadisylate", "naphthalenesulfonate", "camsylate",
+    "camphorsulfonate", "isethionate", "fumarate", "maleate", "tartrate", "bitartrate",
     "oxalate", "malonate", "pamoate", "embonate", "xinafoate", "hippurate", "orotate",
-    "mandelate", "trifluoroacetate", "benzathine",
+    "mandelate", "trifluoroacetate", "lactobionate", "gluceptate", "estolate", "polistirex",
+    "benzathine",
 ]
 # Names that also appear as excipients, buffers or counterions in formulation claims
 # (sodium stearyl fumarate, magnesium stearate, phosphate buffer, HPMC acetate succinate...).
 # These flag only when tied to the word "salt" ("sodium salt", "the salt is the citrate").
 COMMON_ION_NAMES = [
-    "sodium", "disodium", "potassium", "dipotassium", "calcium", "hemicalcium", "magnesium",
-    "lithium", "zinc", "ammonium", "choline", "lysine", "arginine", "meglumine",
-    "tromethamine", "diethylamine", "olamine", "chloride", "sulfate", "sulphate", "phosphate",
-    "acetate", "citrate", "lactate", "succinate", "malate", "gluconate", "benzoate",
-    "salicylate", "nitrate", "stearate", "adipate", "aspartate", "glutamate", "formate",
-    "propionate", "carbonate", "bicarbonate",
+    "sodium", "potassium", "calcium", "magnesium", "lithium", "zinc", "ammonium", "choline",
+    "lysine", "arginine", "meglumine", "tromethamine", "diethylamine", "olamine", "chloride",
+    "sulfate", "sulphate", "phosphate", "acetate", "citrate", "lactate", "succinate", "malate",
+    "gluconate", "benzoate", "salicylate", "nitrate", "stearate", "adipate", "aspartate",
+    "glutamate", "formate", "propionate", "carbonate", "bicarbonate",
 ]
 ALL_SALT_NAMES = SPECIFIC_SALT_NAMES + COMMON_ION_NAMES
-_SPECIFIC = "|".join(SPECIFIC_SALT_NAMES)
-_ANY = "|".join(ALL_SALT_NAMES)
+_PREFIX = r"(?:mono|di|tri|tetra|hemi|sesqui|bis)?"
+_SPECIFIC = _PREFIX + "(?:" + "|".join(SPECIFIC_SALT_NAMES) + ")"
+_ANY = _PREFIX + "(?:" + "|".join(ALL_SALT_NAMES) + ")"
 
+# (pattern, salt name starts the match) -- when True, the word just before the match is the
+# compound the salt belongs to, and is checked against other drugs' names.
 SALT_PATTERNS = [
-    rf"\b(?:{_ANY})\s+salts?\b",                                         # "sodium salt", "fumarate salt"
-    rf"\bsalts?\s+(?:is|are|being|which is)\s+(?:a|an|the)?\s*(?:{_ANY})\b",  # "the salt is the citrate"
-    r"\b[\w\-]+\s+acid\s+(?:addition\s+)?salts?\b",                      # "maleic acid salt"
-    r"\bsalts?\s+of\b[^.;]{0,150}?\bwith\s+[\w\-]+(?:\s+[\w\-]+)?\s+acid\b",  # "salt of X with fumaric acid"
-    rf"\b(?:{_SPECIFIC})\b",                                             # bare specific name
+    (rf"\b{_ANY}\s+salts?\b", True),                                       # "sodium salt", "fumarate salt"
+    (rf"\bsalts?\s+(?:is|are|being|which is)\s+(?:a|an|the)?\s*{_ANY}\b", False),  # "the salt is the citrate"
+    (r"\b[\w\-]+\s+acid\s+(?:addition\s+)?salts?\b", False),                 # "maleic acid salt"
+    (r"\bsalts?\s+of\b[^.;]{0,150}?\bwith\s+[\w\-]+(?:\s+[\w\-]+)?\s+acid\b", False),  # "salt of X with fumaric acid"
+    (rf"\b{_SPECIFIC}\b", True),                                            # bare specific name
 ]
 # Checked against the end of each hit (the hit plus a few preceding words)
 SALT_EXCLUSIONS = [
@@ -143,6 +146,25 @@ SALT_EXCLUSIONS = [
     r"\b(?:acceptable|suitable|physiologically|pharmaceutical|inorganic|organic|mineral|"
     r"an?|the|or|and|its|thereof)\s+acid\s+(?:addition\s+)?salts?",
 ]
+# Words in Orange Book ingredient names that are not drug names
+_NOT_DRUG_WORDS = {
+    "acid", "water", "anhydrous", "hydrate", "monohydrate", "dihydrate", "trihydrate",
+    "hemihydrate", "sesquihydrate", "hydrochloric", "sulfuric", "phosphoric", "kit",
+    "complex", "extended", "release", "injection", "oral", "topical",
+}
+_SALT_WORD = re.compile(rf"^{_ANY}$", re.I)
+
+
+def drug_name_words(ingredients):
+    """Drug-name words from Orange Book ingredient strings ("METFORMIN HYDROCHLORIDE; SITAGLIPTIN PHOSPHATE")."""
+    words = set()
+    for ingredient in ingredients:
+        for word in re.findall(r"[a-z][a-z\-]+", str(ingredient).lower()):
+            if len(word) >= 5 and word not in _NOT_DRUG_WORDS and not _SALT_WORD.match(word):
+                words.add(word)
+    return words
+
+
 GENERIC_SALT = r"\bsalts?\b"
 
 CRYSTALLINE_PATTERNS = [
@@ -161,17 +183,36 @@ AMORPHOUS_PATTERNS = [
 ]
 
 
+def _context(text, m):
+    """The match plus a few preceding words, so the reviewer sees what it attaches to."""
+    start = text.rfind(" ", 0, max(0, m.start() - 25)) + 1
+    return " ".join(text[start:m.end()].split())
+
+
 def _find(patterns, text, exclusions=()):
     hits = []
     for pattern in patterns:
         for m in re.finditer(pattern, text, flags=re.I):
-            # Show a few words before the match so the reviewer sees what it attaches to
-            start = text.rfind(" ", 0, max(0, m.start() - 25)) + 1
-            context = " ".join(text[start:m.end()].split())
-            if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in exclusions):
-                continue
-            hits.append(context)
+            context = _context(text, m)
+            if not any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in exclusions):
+                hits.append(context)
     return hits
+
+
+def _find_salts(text, other_drugs):
+    """Salt hits split into (this drug's salts, other drugs' salts)."""
+    own, other = [], []
+    for pattern, name_first in SALT_PATTERNS:
+        for m in re.finditer(pattern, text, flags=re.I):
+            context = _context(text, m)
+            if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in SALT_EXCLUSIONS):
+                continue
+            previous = re.search(r"([a-z][a-z\-]*)\W*$", text[max(0, m.start() - 60):m.start()], flags=re.I) if name_first else None
+            if previous and previous.group(1).lower() in other_drugs:
+                other.append(context)
+            else:
+                own.append(context)
+    return own, other
 
 
 def _dedupe(items, limit=6):
@@ -188,16 +229,21 @@ def _dedupe(items, limit=6):
     return out[:limit]
 
 
-def classify_claims(claims):
-    """Flag solid-form claim language and return the phrases that triggered each flag."""
+def classify_claims(claims, other_drugs=frozenset()):
+    """Flag solid-form claim language and return the phrases that triggered each flag.
+
+    other_drugs: names of marketed drugs other than the patent's own drug. A salt named
+    right after one of them ("metformin hydrochloride") is reported but not flagged.
+    """
     crystalline = _find(CRYSTALLINE_PATTERNS, claims)
     amorphous = _find(AMORPHOUS_PATTERNS, claims)
-    salt = _find(SALT_PATTERNS, claims, SALT_EXCLUSIONS)
+    salt, other_salt = _find_salts(claims, other_drugs)
     evidence = []
-    for label, hits in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt)):
+    for label, hits in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt),
+                        ("Other drug's salt, not flagged", other_salt)):
         if hits:
             evidence.append(f"{label}: " + " | ".join(_dedupe(hits)))
-    if not salt and re.search(GENERIC_SALT, claims, flags=re.I):
+    if not salt and not other_salt and re.search(GENERIC_SALT, claims, flags=re.I):
         evidence.append("Salt: generic language only")
     return {
         "Crystalline": bool(crystalline),
@@ -227,7 +273,7 @@ def clean_claims(text):
     return unicodedata.normalize("NFKC", text)
 
 
-def parse_patent_google(patent_number):
+def parse_patent_google(patent_number, other_drugs=frozenset()):
     blank = {flag: None for flag in FLAG_COLUMNS}
     try:
         html = _fetch_patent_page(patent_number)
@@ -243,7 +289,7 @@ def parse_patent_google(patent_number):
     if not claims:
         return {**blank, "Form Evidence": "", "Assignee": assignee, "Claims": "",
                 "Lookup Status": "No claims found on Google Patents"}
-    return {**classify_claims(claims), "Assignee": assignee, "Claims": claims, "Lookup Status": "OK"}
+    return {**classify_claims(claims, other_drugs), "Assignee": assignee, "Claims": claims, "Lookup Status": "OK"}
 
 
 # ---------------------------------------------------------------------------
@@ -286,12 +332,15 @@ def generate_merged_df(year, progress=None):
         .rename(columns={"Patent_No": "Patent Number"})
     )
 
+    # Every marketed drug's name, so salts of other drugs named in claims can be set aside
+    all_drug_words = drug_name_words(products_df["Ingredient"].dropna().unique())
     patents = list(result["Patent Number"].unique())
     lookups = {}
     for i, patent in enumerate(patents, start=1):
         if progress:
             progress(i, len(patents), patent)
-        lookups[patent] = parse_patent_google(patent)
+        own_words = drug_name_words(result.loc[result["Patent Number"] == patent, "Active Ingredient"])
+        lookups[patent] = parse_patent_google(patent, frozenset(all_drug_words - own_words))
     for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Lookup Status", "Claims"]:
         result[field] = result["Patent Number"].map(lambda p: lookups[p][field])
     for field in FLAG_COLUMNS:
