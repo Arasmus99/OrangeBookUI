@@ -127,7 +127,7 @@ if df is None:
 for col, default in (("Drug Name", ""), ("Active Ingredient", ""), ("Approval Date", ""), ("Issue Date", ""),
                      ("Expiration Date", ""), ("PED Expiration", ""), ("DS", False), ("DP", False),
                      ("Lookup Status", "OK"), ("Form Evidence", ""), ("NDA Holder", ""), ("Assignee", ""),
-                     ("SF", None), ("Crystalline", None), ("Amorphous", None), ("Salt", None),
+                     ("SF", None), ("Crystalline", None), ("Amorphous", None), ("Salt", None), ("Cocrystal", None),
                      ("Approval_Year", fetched[0] if fetched else current_year)):
     if col not in df.columns:
         df[col] = default
@@ -154,19 +154,21 @@ with tab_overview:
         st.warning(f"Charts unavailable: {e}")
 
 # === Patents table ===
-FLAG_FILTERS = {"Any solid form": "SF", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous"}
-EDITABLE = ["Crystalline", "Amorphous", "Salt"]
-COLUMN_ORDER = ["Drug Name", "Patent Number", "SF", "Crystalline", "Amorphous", "Salt", "Form Evidence",
+FLAG_FILTERS = {"Any solid form": "SF", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous",
+                "Cocrystal": "Cocrystal"}
+EDITABLE = ["Crystalline", "Amorphous", "Salt", "Cocrystal"]
+COLUMN_ORDER = ["Drug Name", "Patent Number", "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "Form Evidence",
                 "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP", "Active Ingredient",
                 "Approval Date", "NDA Holder", "Assignee", "Lookup Status", "Google Patents"]
 DATE = "MMM D, YYYY"
 COLUMN_CONFIG = {
     "Drug Name": st.column_config.TextColumn("Drug", pinned=True),
     "Patent Number": st.column_config.TextColumn("Patent", pinned=True),
-    "SF": st.column_config.CheckboxColumn("Solid form", help="Set automatically: crystalline, amorphous or salt"),
+    "SF": st.column_config.CheckboxColumn("Solid form", help="Set automatically: crystalline, amorphous, salt or cocrystal"),
     "Crystalline": st.column_config.CheckboxColumn("Crystalline", help="Editable"),
     "Amorphous": st.column_config.CheckboxColumn("Amorphous", help="Editable"),
     "Salt": st.column_config.CheckboxColumn("Salt", help="Editable. Flagged only when the claims name a specific salt"),
+    "Cocrystal": st.column_config.CheckboxColumn("Cocrystal", help="Editable. A cocrystal also counts as crystalline"),
     "Form Evidence": st.column_config.TextColumn("Evidence", width="large",
                                                  help="Claim phrases that set each flag"),
     "Issue Date": st.column_config.DateColumn("Issued", format=DATE),
