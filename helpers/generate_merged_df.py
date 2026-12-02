@@ -158,13 +158,14 @@ _ANY = _PREFIX + "(?:" + "|".join(ALL_SALT_NAMES) + ")"
 # (pattern, salt name starts the match) -- when True, the word just before the match is the
 # compound the salt belongs to, and is checked against other drugs' names.
 SALT_PATTERNS = [
-    (rf"\b{_ANY}\s+salts?\b", True),                                       # "sodium salt", "fumarate salt"
+    (rf"\b{_ANY}\s+salt\b", True),                                         # "sodium salt", "fumarate salt" (plural "calcium salts" is a class, not a form)
     (rf"\bsalts?\s+(?:is|are|being|which is)\s+(?:a|an|the)?\s*{_ANY}\b", False),  # "the salt is the citrate"
     (r"\b[\w\-]+\s+acid\s+(?:addition\s+)?salts?\b", False),                 # "maleic acid salt"
     (r"\bsalts?\s+of\b[^.;]{0,150}?\bwith\s+[\w\-]+(?:\s+[\w\-]+)?\s+acid\b", False),  # "salt of X with fumaric acid"
     (rf"\b{_SPECIFIC}\b", True),                                            # bare specific name
 ]
 BARE_NAME_PATTERN = len(SALT_PATTERNS) - 1
+NAMED_SALT_PATTERN = 0
 # Checked against the end of each hit (the hit plus a few preceding words)
 SALT_EXCLUSIONS = [
     r"stearyl\s+fumarate",  # sodium stearyl fumarate (tablet lubricant)
@@ -177,17 +178,32 @@ _NOT_DRUG_WORDS = {
     "acid", "water", "anhydrous", "hydrate", "monohydrate", "dihydrate", "trihydrate",
     "hemihydrate", "sesquihydrate", "hydrochloric", "sulfuric", "phosphoric", "kit",
     "complex", "extended", "release", "injection", "oral", "topical",
+    # inorganic and ester words that follow a drug name or a metal ("MAGNESIUM HYDROXIDE",
+    # "TESTOSTERONE CYPIONATE") and never name a drug themselves
+    "hydroxide", "oxide", "dioxide", "peroxide", "bromide", "iodide", "fluoride", "sulfide",
+    "carbamate", "cypionate", "enanthate", "palmitate", "undecanoate", "valerate", "propionate",
+    "dipropionate", "butyrate", "decanoate", "acetonide", "hyclate", "hydrate",
 }
 _SALT_WORD = re.compile(rf"^{_ANY}$", re.I)
 
 
 def drug_name_words(ingredients):
-    """Drug-name words from Orange Book ingredient strings ("METFORMIN HYDROCHLORIDE; SITAGLIPTIN PHOSPHATE")."""
+    """Drug names from Orange Book ingredient strings.
+
+    Takes the first real word of each ingredient ("METFORMIN HYDROCHLORIDE; SITAGLIPTIN
+    PHOSPHATE" -> metformin, sitagliptin), skipping salt words ("SODIUM OXYBATE" -> oxybate).
+    Later words are usually salts or esters ("CHLORPHENESIN CARBAMATE", "TESTOSTERONE
+    CYPIONATE") and are not drug names.
+    """
     words = set()
     for ingredient in ingredients:
-        for word in re.findall(r"[a-z][a-z\-]+", str(ingredient).lower()):
-            if len(word) >= 5 and word not in _NOT_DRUG_WORDS and not _SALT_WORD.match(word):
-                words.add(word)
+        for component in re.split(r"[;,]", str(ingredient).lower()):
+            for word in re.findall(r"[a-z][a-z\-]+", component):
+                if word in _NOT_DRUG_WORDS or _SALT_WORD.match(word):
+                    continue
+                if len(word) >= 5:
+                    words.add(word)
+                break  # only the first real word of each ingredient
     return words
 
 
@@ -259,13 +275,15 @@ def _names_a_compound(text, m):
     it is an ester; neither is a salt.
     """
     token_start = text.rfind(" ", 0, m.start()) + 1       # include locants like "4-methyl"
+    if re.search(r"[)\]}]", text[token_start:m.start()]):
+        return False  # "...methyl]benzenesulfonate": the tail of a longer chemical name
     before = text[:token_start].rstrip().rsplit(" ", 1)[-1] if text[:token_start].strip() else ""
     if not before or before[-1] in ",;:(":
         return False
     if re.fullmatch(r"\(?[a-z0-9]{1,5}\)|[ivxlc]+\)|[a-z]\)", before, flags=re.I):   # (v), (a), (12), iv)
         return False
     word = before.rstrip(".").lower()
-    if word in _CONNECTORS or word.endswith("yl"):
+    if word in _CONNECTORS or word.endswith("yl") or word.isdigit():   # isdigit: a claim number "12."
         return False
     return True
 
@@ -280,8 +298,21 @@ def _find_salts(text):
             context = _context(text, m)
             if any(re.search(rf"(?:{ex})$", context, flags=re.I) for ex in SALT_EXCLUSIONS):
                 continue
-            previous = re.search(r"([a-z][a-z\-]*)\W*$", text[max(0, m.start() - 60):m.start()], flags=re.I) if name_first else None
-            hits.append((context, previous.group(1).lower() if previous else "", _is_salt_list(text, m)))
+            # Up to three plain words before the salt name ("tenofovir disoproxil fumarate"),
+            # stopping at punctuation, a connector or chemical nomenclature, so that
+            # "...phenyl]carbamate hydrochloride" stays this drug's salt
+            before = []
+            if name_first:
+                token_start = text.rfind(" ", 0, m.start()) + 1
+                for word in reversed(text[max(0, token_start - 120):token_start].split()[-3:]):
+                    clean = word.lower()
+                    if not re.fullmatch(r"[a-z][a-z\-]*", clean) or clean in _CONNECTORS:
+                        break
+                    before.append(clean)
+            in_list = _is_salt_list(text, m)
+            if index == NAMED_SALT_PATTERN and text[:m.start()].rstrip().endswith(","):
+                in_list = True  # "..., calcium salt, ..." inside a list of ingredients
+            hits.append((context, " ".join(before), in_list))
     return hits
 
 
@@ -324,7 +355,7 @@ def classify_hits(hits, other_drugs=frozenset()):
     salt, other_salt, listed = [], [], []
     for hit in hits["salt"]:
         phrase, before, in_list = (tuple(hit) + (False,))[:3]  # older cached entries have no list flag
-        if before and before in other_drugs:
+        if any(word in other_drugs for word in before.split()):
             other_salt.append(phrase)
         elif in_list:
             listed.append(phrase)
