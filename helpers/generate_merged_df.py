@@ -20,10 +20,10 @@ RETRYABLE = {429, 500, 502, 503, 504}
 OUTPUT_COLUMNS = [
     "Drug Name", "Active Ingredient", "Approval Date", "Patent Number",
     "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP",
-    "SF", "Crystalline", "Amorphous", "Salt", "Form Evidence",
+    "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "Form Evidence",
     "NDA Holder", "Assignee", "Lookup Status", "Google Patents",
 ]
-FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt"]
+FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt", "Cocrystal"]
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +218,11 @@ CRYSTALLINE_PATTERNS = [
     r"\b(?:xrpd|pxrd)\b",
     r"\b(?:2|two)\s*-?\s*(?:θ|theta)\b",
 ]
+# A cocrystal is also crystalline, so these phrases set both flags
+COCRYSTAL_PATTERNS = [
+    r"\bco-?crystal(?:s|line)?\b",
+    r"\bco-?former\b",
+]
 AMORPHOUS_PATTERNS = [
     r"\bamorphous\b(?!\s+(?:silica|silicon|colloidal))",  # skip amorphous silica excipient
     r"\bnon[\s-]?crystalline\b",
@@ -335,6 +340,7 @@ def extract_form_hits(claims):
     return {
         "crystalline": _find(CRYSTALLINE_PATTERNS, claims),
         "amorphous": _find(AMORPHOUS_PATTERNS, claims),
+        "cocrystal": _find(COCRYSTAL_PATTERNS, claims),
         "salt": _find_salts(claims),
         "generic_salt": bool(re.search(GENERIC_SALT, claims, flags=re.I)),
     }
@@ -352,6 +358,9 @@ def classify_hits(hits, other_drugs=frozenset()):
     right after one of them ("metformin hydrochloride") is reported but not flagged.
     """
     crystalline, amorphous = hits["crystalline"], hits["amorphous"]
+    cocrystal = hits.get("cocrystal", [])  # missing from lookups cached before this column existed
+    if cocrystal:  # report cocrystal phrases once, under Cocrystal
+        crystalline = [p for p in crystalline if not re.search(r"co-?crystal", p, flags=re.I)]
     salt, other_salt, listed = [], [], []
     for hit in hits["salt"]:
         phrase, before, in_list = (tuple(hit) + (False,))[:3]  # older cached entries have no list flag
@@ -362,7 +371,8 @@ def classify_hits(hits, other_drugs=frozenset()):
         else:
             salt.append(phrase)
     evidence = []
-    for label, phrases in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Salt", salt),
+    for label, phrases in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Cocrystal", cocrystal),
+                           ("Salt", salt),
                            ("Salt list, not flagged", listed),
                            ("Other drug's salt, not flagged", other_salt)):
         if phrases:
@@ -370,10 +380,11 @@ def classify_hits(hits, other_drugs=frozenset()):
     if not salt and not other_salt and not listed and hits["generic_salt"]:
         evidence.append("Salt: generic language only")
     return {
-        "Crystalline": bool(crystalline),
+        "Crystalline": bool(crystalline or cocrystal),
         "Amorphous": bool(amorphous),
         "Salt": bool(salt),
-        "SF": bool(crystalline or amorphous or salt),
+        "Cocrystal": bool(cocrystal),
+        "SF": bool(crystalline or amorphous or salt or cocrystal),
         "Form Evidence": "; ".join(evidence),
     }
 
