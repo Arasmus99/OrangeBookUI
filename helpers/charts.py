@@ -19,11 +19,14 @@ GRAY_DARK = "#7F8D99"    # compound-patent dots (needs to read against the gray 
 TEXT_SECONDARY = "#4F6273"
 NAVY = "#092241"
 
-FORM_TYPES = ["SF", "Crystalline", "Salt", "Amorphous"]
-FORM_LABELS = {"SF": "Any solid form", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous"}
+FORM_TYPES = ["SF", "Crystalline", "Salt", "Amorphous", "Cocrystal"]
+FORM_LABELS = {"SF": "Any solid form", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous",
+               "Cocrystal": "Cocrystal"}
 
 
 def _flag(df, col):
+    if col not in df.columns:
+        return pd.Series(False, index=df.index)
     return df[col].fillna(False).astype(bool)
 
 
@@ -95,7 +98,7 @@ def patents_per_drug_data(df, top=20):
         .groupby(["Drug Name", "Category"]).size().rename("Patents").reset_index()
     )
     totals = counts.groupby("Drug Name")["Patents"].sum().sort_values(ascending=False)
-    keep = list(totals.index[:top])
+    keep = list(totals.index if top is None else totals.index[:top])
     counts = counts[counts["Drug Name"].isin(keep)]
     counts["Total"] = counts["Drug Name"].map(totals)
     return counts, keep
@@ -126,7 +129,7 @@ def patents_per_drug_chart(data, order):
 # Chart 3: latest compound-patent expiry vs latest solid-form patent expiry
 # ---------------------------------------------------------------------------
 
-def expiry_gap_data(df):
+def expiry_gap_data(df, top=None):
     """One row per drug that has both a compound patent and a solid-form patent.
 
     Compound patent: drug-substance (DS) patent not flagged as solid form.
@@ -147,7 +150,12 @@ def expiry_gap_data(df):
         rows.append({"Drug Name": drug, "Compound": c["Expires"], "Compound patent": f"US{c['Patent Number']}",
                      "Solid form": s["Expires"], "Solid-form patent": f"US{s['Patent Number']}",
                      "Years": round(gap, 1), "Label": f"{gap:+.1f} yrs"})
-    return pd.DataFrame(rows)
+    data = pd.DataFrame(rows)
+    if data.empty:
+        return data
+    # Largest gap first: the drugs whose solid-form patents outlast the compound patent the longest
+    data = data.sort_values("Years", ascending=False)
+    return data if top is None else data.head(top)
 
 
 def expiry_gap_chart(data):
@@ -215,25 +223,28 @@ def by_year_chart(data):
 
 
 # ---------------------------------------------------------------------------
-# Chart 5: listed patents by issue date, salt patents highlighted
+# Chart 5: listed patents by issue date, one solid-form category highlighted
 # ---------------------------------------------------------------------------
 
-SALT_SERIES = "Salt patents"
 OTHER_SERIES = "Other listed patents"
 
 
-def issue_dates(df):
-    """One row per unique patent with its issue date and salt flag."""
+def _series_name(category):
+    return "Solid-form patents" if category == "SF" else f"{FORM_LABELS[category]} patents"
+
+
+def issue_dates(df, category="SF"):
+    """One row per unique patent with its issue date and whether it is in the category."""
     d = df.drop_duplicates("Patent Number").copy()
     d["Issued"] = pd.to_datetime(d.get("Issue Date"), errors="coerce")
-    d["is_salt"] = _flag(d, "Salt")
+    d["in_category"] = _flag(d, category)
     return d
 
 
-def default_granularity(df):
-    """Month when the salt patents issued within two years of each other, else year."""
-    d = issue_dates(df)
-    dates = d.loc[d["is_salt"], "Issued"].dropna()
+def default_granularity(df, category="SF"):
+    """Month when the category's patents issued within two years of each other, else year."""
+    d = issue_dates(df, category)
+    dates = d.loc[d["in_category"], "Issued"].dropna()
     if dates.empty:
         dates = d["Issued"].dropna()
     if dates.empty:
@@ -241,18 +252,19 @@ def default_granularity(df):
     return "Month" if (dates.max() - dates.min()).days <= 731 else "Year"
 
 
-def salt_over_time_data(df, granularity="Year"):
-    """Unique listed patents per issue period, split into salt and other.
+def patents_over_time_data(df, granularity="Year", category="SF"):
+    """Unique listed patents per issue period, split into the category and everything else.
 
     Every period between the first and last issue date appears, including
     empty ones. Returns (long-format data, periods in order, patents with
     no readable issue date).
     """
-    d = issue_dates(df)
+    series = _series_name(category)
+    d = issue_dates(df, category)
     undated = d.loc[d["Issued"].isna(), "Patent Number"].tolist()
     d = d[d["Issued"].notna()]
     if d.empty:
-        return pd.DataFrame(columns=["Period", "Series", "Patents", "Salt patents", "All listed"]), [], undated
+        return pd.DataFrame(columns=["Period", "Series", "Patents", series, "All listed"]), [], undated
     if granularity == "Month":
         d["Period"] = d["Issued"].dt.strftime("%b %Y")
         span = pd.period_range(d["Issued"].min(), d["Issued"].max(), freq="M")
@@ -260,48 +272,47 @@ def salt_over_time_data(df, granularity="Year"):
     else:
         d["Period"] = d["Issued"].dt.year.astype(str)
         periods = [str(y) for y in range(d["Issued"].dt.year.min(), d["Issued"].dt.year.max() + 1)]
-    salt = d[d["is_salt"]].groupby("Period").size()
+    hits = d[d["in_category"]].groupby("Period").size()
     total = d.groupby("Period").size()
     rows = []
     for period in periods:
-        n_salt, n_all = int(salt.get(period, 0)), int(total.get(period, 0))
-        start = pd.to_datetime(period, format="%b %Y" if granularity == "Month" else "%Y")
-        for series, n in ((SALT_SERIES, n_salt), (OTHER_SERIES, n_all - n_salt)):
-            rows.append({"Period": period, "Date": start, "Series": series, "Patents": n,
-                         "Salt patents": n_salt, "All listed": n_all})
+        n_hit, n_all = int(hits.get(period, 0)), int(total.get(period, 0))
+        for name, n in ((series, n_hit), (OTHER_SERIES, n_all - n_hit)):
+            rows.append({"Period": period, "Series": name, "Patents": n, series: n_hit, "All listed": n_all})
     return pd.DataFrame(rows), periods, undated
 
 
-def salt_over_time_chart(data, periods, granularity):
+def patents_over_time_chart(data, periods, granularity, category="SF"):
+    series = _series_name(category)
     many = len(periods) > 24
     title = f"Patent issue {granularity.lower()}"
     if many:
-        # Long monthly span: true time axis so ticks land on year boundaries
-        x = alt.X("yearmonth(Date):T", title=title,
-                  axis=alt.Axis(format="%Y", tickCount="year", labelAngle=0, grid=False))
-        bar_mark = alt.MarkDef(type="bar", width={"band": 0.75})
+        # Long monthly span: one thin bar per month, labeled only at each January
+        axis = alt.Axis(labelExpr="indexof(datum.label, 'Jan') == 0 ? substring(datum.label, 4) : ''",
+                        labelAngle=0, labelOverlap=False, ticks=False)
+        padding = 0.25
     else:
         # Up to 24 periods: one labeled column each, with gaps between bars
-        x = alt.X("Period:N", sort=periods, title=title, scale=alt.Scale(paddingInner=0.35),
-                  axis=alt.Axis(labelAngle=-45 if granularity == "Month" else 0))
-        bar_mark = alt.MarkDef(type="bar")
-    bars = alt.Chart(data).mark_bar(**{k: v for k, v in bar_mark.to_dict().items() if k != "type"}).encode(
+        axis = alt.Axis(labelAngle=-45 if granularity == "Month" else 0)
+        padding = 0.35
+    x = alt.X("Period:N", sort=periods, title=title, scale=alt.Scale(paddingInner=padding), axis=axis)
+    bars = alt.Chart(data).mark_bar().encode(
         x=x,
         y=alt.Y("Patents:Q", stack=True, title="Orange Book-listed patents issued",
                 axis=alt.Axis(tickMinStep=1, format="d")),
-        color=alt.Color("Series:N", scale=alt.Scale(domain=[SALT_SERIES, OTHER_SERIES], range=[TEAL, GRAY]),
+        color=alt.Color("Series:N", scale=alt.Scale(domain=[series, OTHER_SERIES], range=[TEAL, GRAY]),
                         legend=alt.Legend(orient="top", title=None)),
-        order=alt.Order("Series:N", sort="descending"),  # salt sits on the baseline
+        order=alt.Order("Series:N", sort="descending" if series > OTHER_SERIES else "ascending"),
         tooltip=[alt.Tooltip("Period:N", title=f"Issue {granularity.lower()}"),
-                 alt.Tooltip("Salt patents:Q"), alt.Tooltip("All listed:Q", title="All listed patents issued")],
+                 alt.Tooltip(f"{series}:Q"), alt.Tooltip("All listed:Q", title="All listed patents issued")],
     )
-    salt_only = data[(data["Series"] == SALT_SERIES) & (data["Patents"] > 0)]
-    labels = alt.Chart(salt_only).mark_text(dy=-7, color=TEXT_SECONDARY, fontSize=11).encode(
+    highlighted = data[(data["Series"] == series) & (data["Patents"] > 0)]
+    labels = alt.Chart(highlighted).mark_text(dy=-7, color=TEXT_SECONDARY, fontSize=11).encode(
         x=x, y=alt.Y("Patents:Q"), text="Patents:Q")
     layers = bars if many else bars + labels
     return layers.properties(
         height=340,
-        title=alt.TitleParams(f"Salt patents by issue {granularity.lower()}", offset=14),
+        title=alt.TitleParams(f"{series} by issue {granularity.lower()}", offset=14),
     )
 
 
@@ -337,14 +348,23 @@ def render_kpis(df, not_in_ob, no_patents):
     k1.metric("Novel approvals", s["approvals"], border=True)
     k2.metric("With listed patents", s["drugs"], border=True)
     k3.metric("Listed patents", s["patents"], help="Unique patent numbers", border=True)
-    help_sf = ("Drugs with at least one listed patent flagged crystalline, amorphous or salt, "
+    help_sf = ("Drugs with at least one listed patent flagged crystalline, amorphous, salt or cocrystal, "
                "as a share of drugs with listed patents. Reflects review edits.")
     if s["unread"]:
         help_sf += f" {s['unread']} patent(s) couldn't be read and aren't counted."
     k4.metric("With a solid-form patent", f"{s['sf_drugs']} ({s['sf_share']:.0%})", help=help_sf, border=True)
 
 
-CHARTS = ["Solid-form share", "Salt patents over time", "Patents per drug", "Expiry: compound vs. solid form",
+TOP_CHOICES = ["10", "20", "50", "All"]
+
+
+def _top_n(label, key):
+    """Segmented "Show" control; returns a count, or None for all."""
+    choice = st.segmented_control(label, TOP_CHOICES, default="20", key=key) or "20"
+    return None if choice == "All" else int(choice)
+
+
+CHARTS = ["Solid-form share", "Patents over time", "Patents per drug", "Expiry: compound vs. solid form",
           "By approval year"]
 
 
@@ -360,39 +380,61 @@ def render_charts(df, years=None):
         data = form_share_data(df)
         _show(form_share_chart(data), data.drop(columns=["Label"]), "solid_form_share.png", "share")
         st.caption("A drug counts once per type if any of its listed patents is flagged. "
-                   "Any solid form means crystalline, amorphous or salt.")
-    elif choice == "Salt patents over time":
-        default = default_granularity(df)
-        granularity = st.segmented_control("Group by", ["Year", "Month"], default=default,
-                                           key="salt_granularity") or default
-        data, periods, undated = salt_over_time_data(df, granularity)
+                   "Any solid form means crystalline, amorphous, salt or cocrystal. A cocrystal also counts as crystalline.")
+    elif choice == "Patents over time":
+        c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+        labels = {FORM_LABELS[c]: c for c in FORM_TYPES}
+        chosen = c1.segmented_control("Show", list(labels), default="Any solid form", key="time_category") \
+            or "Any solid form"
+        category = labels[chosen]
+        default = default_granularity(df, category)
+        granularity = c2.segmented_control("Group by", ["Year", "Month"], default=default,
+                                           key="time_granularity") or default
+        data, periods, undated = patents_over_time_data(df, granularity, category)
+        series = _series_name(category)
         if data.empty:
             st.info("No issue dates yet. Fetch again to read issue dates from Google Patents.")
         else:
-            _show(salt_over_time_chart(data, periods, granularity), data[data["Series"] == SALT_SERIES]
-                  .drop(columns=["Series", "Patents", "Date"]), "salt_patents_by_issue_date.png", "salt_time")
+            slug = series.lower().replace(" ", "_").replace("-", "_")
+            _show(patents_over_time_chart(data, periods, granularity, category),
+                  data[data["Series"] == series].drop(columns=["Series", "Patents"]),
+                  f"{slug}_by_issue_date.png", "patents_time")
             note = ("Each patent counts once, in the period it issued, even if listed for several drugs. "
-                    "Teal marks patents flagged Salt; gray marks the other listed patents for the same drugs.")
+                    f"Teal marks {series.lower()}; gray marks the other listed patents for the same drugs.")
+            if category == "SF":
+                note += " Solid form means crystalline, amorphous, salt or cocrystal."
             if undated:
                 note += f" {len(undated)} patent(s) without a readable issue date aren't shown."
             st.caption(note)
     elif choice == "Patents per drug":
-        data, order = patents_per_drug_data(df)
+        top = _top_n("Drugs shown", "per_drug_top")
+        data, order = patents_per_drug_data(df, top)
+        total = df.loc[df["Patent Number"].notna(), "Drug Name"].nunique()
         if data.empty:
             st.info("No listed patents to chart.")
         else:
             _show(patents_per_drug_chart(data, order), data, "patents_per_drug.png", "per_drug")
-            if df["Drug Name"].nunique() > len(order):
-                st.caption(f"Top {len(order)} drugs by number of listed patents.")
+            if total > len(order):
+                st.caption(f"Showing the {len(order)} drugs with the most listed patents, of {total} drugs "
+                           f"with listed patents. Choose All to see every drug.")
+            else:
+                st.caption(f"All {total} drugs with listed patents.")
     elif choice == "Expiry: compound vs. solid form":
-        data = expiry_gap_data(df)
+        top = _top_n("Drugs shown", "gap_top")
+        everything = expiry_gap_data(df)
+        data = everything if top is None else everything.head(top)
         if data.empty:
             st.info("No drug has both a compound patent and a solid-form patent listed.")
         else:
             table = data.assign(**{"Compound": data["Compound"].dt.date,
                                    "Solid form": data["Solid form"].dt.date}).drop(columns=["Label"])
             _show(expiry_gap_chart(data), table, "compound_vs_solid_form_expiry.png", "gap")
-            st.caption("Compound patent means a drug-substance (DS) patent not flagged as a solid form. "
+            if len(everything) > len(data):
+                shown = (f"Showing the {len(data)} drugs with the largest gap, of {len(everything)} drugs "
+                         f"with both a compound and a solid-form patent; choose All to see every drug.")
+            else:
+                shown = f"All {len(everything)} drugs with both a compound and a solid-form patent."
+            st.caption(shown + " Compound patent means a drug-substance (DS) patent not flagged as a solid form. "
                        "Each line runs from the drug's latest-expiring compound patent to its "
                        "latest-expiring solid-form patent; the label gives the difference in years.")
     else:
