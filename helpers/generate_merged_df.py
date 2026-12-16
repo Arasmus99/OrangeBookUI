@@ -20,10 +20,11 @@ RETRYABLE = {429, 500, 502, 503, 504}
 OUTPUT_COLUMNS = [
     "Drug Name", "Active Ingredient", "Approval Date", "Patent Number",
     "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP",
-    "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "Form Evidence",
+    "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "No XRPD", "No Data",
+    "Form Evidence", "Crystalline Claims",
     "NDA Holder", "Assignee", "Lookup Status", "Google Patents",
 ]
-FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt", "Cocrystal"]
+FLAG_COLUMNS = ["SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "No XRPD", "No Data"]
 
 
 # ---------------------------------------------------------------------------
@@ -335,14 +336,148 @@ def _dedupe(items, limit=6):
     return out[:limit]
 
 
-def extract_form_hits(claims):
-    """Short phrases matching solid-form language. The claims text itself is not kept."""
+# ---------------------------------------------------------------------------
+# Claim by claim: crystalline forms claimed without characterizing data
+# ---------------------------------------------------------------------------
+
+# A crystalline form recited in a claim. The lookbehind skips "non-crystalline" and
+# "microcrystalline"; "crystal" alone ("crystal of X") is too loose to use.
+CLAIMED_CRYSTAL = re.compile(
+    r"(?<![\w-])(?:crystalline|crystal\s+forms?|polymorph(?:s|ic)?|co-?crystals?)\b", re.I)
+# Not a claimed form: "substantially free of crystalline material", "not crystalline"
+_CRYSTAL_NEGATED = re.compile(
+    r"\b(?:free\s+(?:of|from)|devoid\s+of|absence\s+of|without|not|less\s+than)\b[^.;,]{0,30}$", re.I)
+# Not the drug: crystalline excipients
+_CRYSTAL_EXCIPIENT = re.compile(
+    r"\s+(?:mannitol|lactose|sucrose|cellulose|sorbitol|xylitol|maltitol|glucose|dextrose|silica|"
+    r"sugar|trehalose|isomalt|erythritol)\b", re.I)
+
+# Characterizing data, strongest first. X-ray covers powder and single-crystal data.
+XRAY_DATA = re.compile(
+    r"\bx-?ray|\bdiffract|\b(?:xrpd|pxrd|xrd|scxrd)\b|\b2\s*-?\s*(?:θ|theta)\b|°\s*2?\s*(?:θ|theta)"
+    r"|\bd-?spacings?\b|\bunit\s+cell\b|\bspace\s+group\b", re.I)
+OTHER_DATA = re.compile(   # spectroscopy, or a figure whose type the claim doesn't name
+    r"\braman\b|\binfra-?red\b|\bft-?ir\b|\bir\s+spectr|\bcm\s*(?:-|−|⁻)\s*1\b|\bcm⁻¹"
+    r"|\bnmr\b|\bnuclear\s+magnetic|\bspectr(?:um|a|oscopy)\b|\bfig(?:ure|s?\.)\s*\d", re.I)
+THERMAL_DATA = re.compile(
+    r"\bdsc\b|\bdifferential\s+scanning|\bendotherm|\bexotherm|\bthermogra|\bmelting\s+(?:point|onset|"
+    r"temperature|range)|\bmelts?\s+at\b|\btga\b|\bthermogravimetric|\bonset\s+(?:temperature|at)\b", re.I)
+DATA_LEVELS = ["No data", "Thermal only", "Other data", "XRPD"]   # weakest to strongest
+
+_CLAIM_REF = re.compile(r"\bclaims?\s+(\d+(?:\s*(?:-|–|to|through|or|and|,)\s*(?:claims?\s+)?\d+)*)", re.I)
+
+
+def _claim_parents(text):
+    """Claim numbers a claim refers to: "claim 3", "any one of claims 1 to 5", "claims 2, 4 or 6"."""
+    parents = set()
+    for m in _CLAIM_REF.finditer(text):
+        nums = [int(n) for n in re.findall(r"\d+", m.group(1))]
+        parents.update(nums)
+        for a, b, sep in zip(nums, nums[1:], re.findall(r"(-|–|to|through|or|and|,)", m.group(1))):
+            if sep in ("-", "–", "to", "through") and 0 < b - a < 200:
+                parents.update(range(a, b + 1))
+    return parents
+
+
+def split_claims(text):
+    """[(number, text)] from the whole claims section when the page's claim markup is missing.
+
+    A claim starts at "N. " followed by a capital letter, and only the next expected number
+    counts, so figures such as "7.1, 14.2 and 21.5 °2θ" or "174 °C. 2. The" split correctly.
+    """
+    starts, expected = [], 1
+    for m in re.finditer(r"(?<![\w.,°])(\d{1,3})\s*\.\s+(?=[A-Z(])", text):
+        if int(m.group(1)) == expected:
+            starts.append((expected, m.start(), m.end()))
+            expected += 1
+    return [(num, text[body:(starts[i + 1][1] if i + 1 < len(starts) else len(text))].strip())
+            for i, (num, _, body) in enumerate(starts)]
+
+
+def _claimed_crystal(text):
+    """The first crystalline-form phrase in a claim with a little context, or ""."""
+    for m in CLAIMED_CRYSTAL.finditer(text):
+        if _CRYSTAL_NEGATED.search(text[max(0, m.start() - 45):m.start()]):
+            continue
+        if _CRYSTAL_EXCIPIENT.match(text, m.end()):
+            continue
+        start = text.rfind(" ", 0, max(0, m.start() - 20)) + 1
+        stop = text.find(" ", min(len(text), m.end() + 45))
+        return " ".join(text[start:stop if stop != -1 else len(text)].split()).rstrip(",;:.")
+    return ""
+
+
+def claim_records(claims):
+    """One compact record per claim; the claim text itself is not kept.
+
+    claims: [(number, text)]. Each record: [number, parent numbers, crystalline phrase or "",
+    x-ray data, other data, thermal data].
+    """
+    return [[num, sorted(p for p in _claim_parents(text) if p < num), _claimed_crystal(text),
+             bool(XRAY_DATA.search(text)), bool(OTHER_DATA.search(text)), bool(THERMAL_DATA.search(text))]
+            for num, text in claims]
+
+
+def _ranges(nums):
+    """[1, 2, 3, 5] -> "1-3, 5"."""
+    out, nums = [], sorted(nums)
+    for n in nums:
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def classify_crystalline_claims(records):
+    """Grade each claim that claims a crystalline form by the data it recites.
+
+    A dependent claim inherits its parents' crystalline language and data. A claim that
+    depends on several claims ("any one of claims 1 to 5") counts as having data only if
+    every claim it depends on has it. Returns the flags and a summary by claim number.
+    """
+    if records is None:  # lookups cached before this column existed, or no claims found
+        return {"No XRPD": None, "No Data": None, "Crystalline Claims": ""}
+    resolved = {}  # number -> (claims a crystalline form, data level index, phrase)
+    for num, parents, phrase, xray, other, thermal in records:
+        parents = [resolved[p] for p in parents if p in resolved]
+        crystal = bool(phrase) or any(p[0] for p in parents)
+        own = 3 if xray else 2 if other else 1 if thermal else 0
+        inherited = min((p[1] for p in parents), default=0)
+        resolved[num] = (crystal, max(own, inherited), phrase or next((p[2] for p in parents if p[2]), ""))
+    by_level = {level: [] for level in range(4)}
+    for num, (crystal, level, _) in resolved.items():
+        if crystal:
+            by_level[level].append(num)
+    parts = []
+    for level in range(4):
+        nums = by_level[level]
+        if not nums:
+            continue
+        part = f"{DATA_LEVELS[level]}: claim{'s' if len(nums) > 1 else ''} {_ranges(nums)}"
+        if level < 3:  # quote the language that needs reviewing
+            phrase = resolved[nums[0]][2]
+            part += f" (“{phrase}”)" if phrase else ""
+        parts.append(part)
+    return {
+        "No XRPD": bool(by_level[0] or by_level[1] or by_level[2]),
+        "No Data": bool(by_level[0]),
+        "Crystalline Claims": "; ".join(parts),
+    }
+
+
+def extract_form_hits(claims, claim_list=None):
+    """Short phrases matching solid-form language. The claims text itself is not kept.
+
+    claim_list: [(number, text)] from the page's claim markup; split from `claims` if absent.
+    """
     return {
         "crystalline": _find(CRYSTALLINE_PATTERNS, claims),
         "amorphous": _find(AMORPHOUS_PATTERNS, claims),
         "cocrystal": _find(COCRYSTAL_PATTERNS, claims),
         "salt": _find_salts(claims),
         "generic_salt": bool(re.search(GENERIC_SALT, claims, flags=re.I)),
+        "claims": claim_records(claim_list or split_claims(claims)),
     }
 
 
@@ -386,6 +521,7 @@ def classify_hits(hits, other_drugs=frozenset()):
         "Cocrystal": bool(cocrystal),
         "SF": bool(crystalline or amorphous or salt or cocrystal),
         "Form Evidence": "; ".join(evidence),
+        **classify_crystalline_claims(hits.get("claims")),
     }
 
 
@@ -424,6 +560,23 @@ def _issue_date(soup):
     return "" if pd.isna(date) else date.strftime("%Y-%m-%d")
 
 
+def _claims_from_markup(claims_block):
+    """[(number, text)] from Google Patents' claim markup (<div class="claim" num="00001">).
+
+    Returns [] when the markup is missing or unnumbered, and the caller splits the text instead.
+    """
+    out = []
+    for tag in claims_block.find_all("div", class_="claim", attrs={"num": True}):
+        try:
+            num = int(tag["num"])
+        except ValueError:
+            return []
+        text = clean_claims(tag.get_text(separator=" ", strip=True))
+        out.append((num, re.sub(r"^\d+\s*\.\s*", "", text)))
+    nums = [n for n, _ in out]
+    return out if nums and nums == sorted(set(nums)) else []
+
+
 @st.cache_data(ttl=7 * 24 * 3600, max_entries=5000, show_spinner=False)
 def _lookup_patent(patent_number):
     """Fetch one Google Patents page and keep only the fields the app uses.
@@ -444,9 +597,10 @@ def _lookup_patent(patent_number):
     claims_block = soup.find("section", itemprop="claims")
     claims = clean_claims(claims_block.get_text(separator=" ", strip=True)) if claims_block else ""
     claims = re.sub(r"^claims\s*(?:\(\d+\))?\s*:?\s*", "", claims, flags=re.I)  # drop "Claims (20)" header
+    claim_list = _claims_from_markup(claims_block) if claims_block else []
     soup.decompose()
     return {"Assignee": assignee, "Issue Date": issued,
-            "hits": extract_form_hits(claims) if claims else None}
+            "hits": extract_form_hits(claims, claim_list) if claims else None}
 
 
 def parse_patent_google(patent_number, other_drugs=frozenset()):
@@ -455,11 +609,12 @@ def parse_patent_google(patent_number, other_drugs=frozenset()):
         page = _lookup_patent(patent_number)
     except Exception as e:
         log(f"US{patent_number}: lookup failed ({e})")
-        return {**blank, "Form Evidence": "", "Assignee": "", "Issue Date": "",
+        return {**blank, "Form Evidence": "", "Crystalline Claims": "", "Assignee": "", "Issue Date": "",
                 "Lookup Status": f"Failed: {e}"}
     found = {"Assignee": page["Assignee"], "Issue Date": page["Issue Date"]}
     if page["hits"] is None:
-        return {**blank, "Form Evidence": "", **found, "Lookup Status": "No claims found on Google Patents"}
+        return {**blank, "Form Evidence": "", "Crystalline Claims": "", **found,
+                "Lookup Status": "No claims found on Google Patents"}
     return {**classify_hits(page["hits"], other_drugs), **found, "Lookup Status": "OK"}
 
 
@@ -517,7 +672,7 @@ def generate_merged_df(year, progress=None):
             log(f"{year}: patent {i} of {len(patents)} (US{patent})")
         own_words = drug_name_words(result.loc[result["Patent Number"] == patent, "Active Ingredient"])
         lookups[patent] = parse_patent_google(patent, frozenset(all_drug_words - own_words))
-    for field in FLAG_COLUMNS + ["Form Evidence", "Assignee", "Issue Date", "Lookup Status"]:
+    for field in FLAG_COLUMNS + ["Form Evidence", "Crystalline Claims", "Assignee", "Issue Date", "Lookup Status"]:
         result[field] = result["Patent Number"].map(lambda p: lookups[p][field])
     for field in FLAG_COLUMNS:
         result[field] = result[field].astype("boolean")
