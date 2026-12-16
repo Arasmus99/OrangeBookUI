@@ -128,6 +128,7 @@ for col, default in (("Drug Name", ""), ("Active Ingredient", ""), ("Approval Da
                      ("Expiration Date", ""), ("PED Expiration", ""), ("DS", False), ("DP", False),
                      ("Lookup Status", "OK"), ("Form Evidence", ""), ("NDA Holder", ""), ("Assignee", ""),
                      ("SF", None), ("Crystalline", None), ("Amorphous", None), ("Salt", None), ("Cocrystal", None),
+                     ("No XRPD", None), ("No Data", None), ("Crystalline Claims", ""),
                      ("Approval_Year", fetched[0] if fetched else current_year)):
     if col not in df.columns:
         df[col] = default
@@ -155,9 +156,11 @@ with tab_overview:
 
 # === Patents table ===
 FLAG_FILTERS = {"Any solid form": "SF", "Crystalline": "Crystalline", "Salt": "Salt", "Amorphous": "Amorphous",
-                "Cocrystal": "Cocrystal"}
-EDITABLE = ["Crystalline", "Amorphous", "Salt", "Cocrystal"]
-COLUMN_ORDER = ["Drug Name", "Patent Number", "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "Form Evidence",
+                "Cocrystal": "Cocrystal", "Crystalline, no XRPD": "No XRPD", "Crystalline, no data": "No Data"}
+FORM_FLAGS = ["Crystalline", "Amorphous", "Salt", "Cocrystal"]  # these set "Solid form"
+EDITABLE = FORM_FLAGS + ["No XRPD", "No Data"]
+COLUMN_ORDER = ["Drug Name", "Patent Number", "SF", "Crystalline", "Amorphous", "Salt", "Cocrystal", "No XRPD",
+                "No Data", "Form Evidence", "Crystalline Claims",
                 "Issue Date", "Expiration Date", "PED Expiration", "DS", "DP", "Active Ingredient",
                 "Approval Date", "NDA Holder", "Assignee", "Lookup Status", "Google Patents"]
 DATE = "MMM D, YYYY"
@@ -169,8 +172,19 @@ COLUMN_CONFIG = {
     "Amorphous": st.column_config.CheckboxColumn("Amorphous", help="Editable"),
     "Salt": st.column_config.CheckboxColumn("Salt", help="Editable. Flagged only when the claims name a specific salt"),
     "Cocrystal": st.column_config.CheckboxColumn("Cocrystal", help="Editable. A cocrystal also counts as crystalline"),
+    "No XRPD": st.column_config.CheckboxColumn(
+        "No XRPD", help="Editable. A claim recites a crystalline form, and neither it nor any claim it depends on "
+                        "recites X-ray diffraction data (peaks, 2θ, XRPD, unit cell). It may recite DSC, IR, "
+                        "Raman or NMR data."),
+    "No Data": st.column_config.CheckboxColumn(
+        "No data", help="Editable. A claim recites a crystalline form, and neither it nor any claim it depends on "
+                        "recites any characterizing data: no X-ray, spectroscopic or thermal data."),
     "Form Evidence": st.column_config.TextColumn("Evidence", width="large",
                                                  help="Claim phrases that set each flag"),
+    "Crystalline Claims": st.column_config.TextColumn(
+        "Crystalline claims", width="large",
+        help="Claims reciting a crystalline form, grouped by the strongest data each recites or inherits: "
+             "no data, thermal only (DSC, melting point), other data (IR, Raman, NMR, an unnamed figure) or XRPD"),
     "Issue Date": st.column_config.DateColumn("Issued", format=DATE),
     "Expiration Date": st.column_config.DateColumn("Expires", format=DATE),
     "PED Expiration": st.column_config.DateColumn("Expires with PED", format=DATE,
@@ -242,7 +256,7 @@ with tab_patents:
             changed_rows.update(rows)
     if changed_rows:
         rows = list(changed_rows)
-        df.loc[rows, "SF"] = df.loc[rows, EDITABLE].fillna(False).any(axis=1)
+        df.loc[rows, "SF"] = df.loc[rows, FORM_FLAGS].fillna(False).any(axis=1)
         st.session_state["patent_df"] = df
         st.session_state["editor_version"] = version + 1
         st.rerun()
