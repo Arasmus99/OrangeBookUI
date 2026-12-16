@@ -247,6 +247,43 @@ def _find(patterns, text, exclusions=()):
     return hits
 
 
+# Forms of a compound that genus claims list together: "a pharmaceutically acceptable salt,
+# enantiomer, polymorph, solvate, hydrate, or prodrug thereof"
+_FORM_WORD = (r"(?:salts?|solvates?|hydrates?|prodrugs?|enantiomers?|stereoisomers?|diastereo(?:iso)?mers?|"
+              r"tautomers?|isomers?|esters?|n-oxides?|metabolites?|clathrates?|derivatives?|co-?crystals?|"
+              r"polymorphs?|complex(?:es)?|chelates?|analogs?|isotopologues?|racemates?|"
+              r"(?:amorphous|crystalline|crystal)\s+forms?)")
+_LIST_SEP = r"(?:,\s*(?:and/or|or|and)?|\band/or\b|\bor\b|\band\b)\s*(?:an?\s+|the\s+|any\s+)?"
+_LISTED_BEFORE = re.compile(rf"\b{_FORM_WORD}\s*{_LIST_SEP}$", re.I)
+_LISTED_AFTER = re.compile(rf"^(?:s|ic)?\s*{_LIST_SEP}{_FORM_WORD}\b", re.I)
+_BOILERPLATE_AFTER = re.compile(r"\bthereof\b", re.I)
+_BOILERPLATE_BEFORE = re.compile(r"\b(?:its|their|(?:pharmaceutically|physiologically)\s+acceptable)\b", re.I)
+
+
+def _in_form_list(text, start, end):
+    """True when a crystalline term is one item in a list of forms of a compound.
+
+    "salt, or a cocrystal thereof" and "solvate, hydrate, co-crystal, clathrate, or polymorph
+    thereof" are genus boilerplate, not a claimed crystalline form. The neighboring item must
+    sit right next to the term, so "a crystalline form of X, or a salt thereof" still counts,
+    and the list must read as boilerplate ("thereof" after it, or "its" or "pharmaceutically
+    acceptable" before it), so "a crystalline salt or co-crystal of X" still counts.
+    """
+    if not (_LISTED_BEFORE.search(text[max(0, start - 60):start]) or _LISTED_AFTER.match(text[end:end + 60])):
+        return False
+    return bool(_BOILERPLATE_AFTER.search(text[end:end + 150])
+                or _BOILERPLATE_BEFORE.search(text[max(0, start - 100):start]))
+
+
+def _find_forms(patterns, text):
+    """Crystalline phrases as (claimed, listed): listed phrases are items in a list of forms."""
+    claimed, listed = [], []
+    for pattern in patterns:
+        for m in re.finditer(pattern, text, flags=re.I):
+            (listed if _in_form_list(text, m.start(), m.end()) else claimed).append(_context(text, m))
+    return claimed, listed
+
+
 # Any salt-like name, for counting how many appear together in one clause
 _SALT_TOKEN = re.compile(rf"\b{_ANY}\b|\b[\w\-]*sulfonate\b|\b\w+ic\s+acid\b", re.I)
 _LIST_CUE = re.compile(r"selected\s+from|group\s+consisting\s+of|one\s+or\s+more\s+of", re.I)
@@ -401,6 +438,8 @@ def _claimed_crystal(text):
             continue
         if _CRYSTAL_EXCIPIENT.match(text, m.end()):
             continue
+        if _in_form_list(text, m.start(), m.end()):
+            continue
         start = text.rfind(" ", 0, max(0, m.start() - 20)) + 1
         stop = text.find(" ", min(len(text), m.end() + 45))
         return " ".join(text[start:stop if stop != -1 else len(text)].split()).rstrip(",;:.")
@@ -471,10 +510,13 @@ def extract_form_hits(claims, claim_list=None):
 
     claim_list: [(number, text)] from the page's claim markup; split from `claims` if absent.
     """
+    crystalline, crystal_list = _find_forms(CRYSTALLINE_PATTERNS, claims)
+    cocrystal, cocrystal_list = _find_forms(COCRYSTAL_PATTERNS, claims)
     return {
-        "crystalline": _find(CRYSTALLINE_PATTERNS, claims),
+        "crystalline": crystalline,
         "amorphous": _find(AMORPHOUS_PATTERNS, claims),
-        "cocrystal": _find(COCRYSTAL_PATTERNS, claims),
+        "cocrystal": cocrystal,
+        "crystal_list": crystal_list + cocrystal_list,
         "salt": _find_salts(claims),
         "generic_salt": bool(re.search(GENERIC_SALT, claims, flags=re.I)),
         "claims": claim_records(claim_list or split_claims(claims)),
@@ -507,6 +549,7 @@ def classify_hits(hits, other_drugs=frozenset()):
             salt.append(phrase)
     evidence = []
     for label, phrases in (("Crystalline", crystalline), ("Amorphous", amorphous), ("Cocrystal", cocrystal),
+                           ("Crystalline form in a list, not flagged", hits.get("crystal_list", [])),
                            ("Salt", salt),
                            ("Salt list, not flagged", listed),
                            ("Other drug's salt, not flagged", other_salt)):
@@ -580,6 +623,9 @@ def _claims_from_markup(claims_block):
 @st.cache_data(ttl=7 * 24 * 3600, max_entries=5000, show_spinner=False)
 def _lookup_patent(patent_number):
     """Fetch one Google Patents page and keep only the fields the app uses.
+
+    Classifier version 3. Change this number whenever extract_form_hits changes: lookups are
+    cached by this function's source, so editing it makes the app re-read every patent.
 
     The claims are read once for solid-form phrases and then discarded; only the
     assignee, issue date and matched phrases are cached. Raises on failure, so
